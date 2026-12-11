@@ -2,7 +2,7 @@ use bson::{Bson, Document};
 
 use super::{
     deserialize_document, ensure_id, extract_id_string, serialize_document, Collection,
-    CollectionError, CollectionResult, DeleteResult, InsertOneResult, UpdateResult,
+    CollectionError, CollectionResult, DeleteResult, FindOptions, InsertOneResult, UpdateResult,
 };
 use crate::index::{extract_index_key_with_collation, resolve_index_type, IndexSpec, IndexType};
 use crate::query::eval_query;
@@ -29,53 +29,110 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
         return_after: bool,
         projection: Option<Document>,
     ) -> CollectionResult<Option<Document>> {
+        self.find_one_and_update_with_options(
+            filter,
+            update,
+            upsert,
+            return_after,
+            projection,
+            None,
+        )
+        .map(|(image, _)| image)
+    }
+
+    pub fn find_one_and_update_with_options(
+        &self,
+        filter: Document,
+        update: Document,
+        upsert: bool,
+        return_after: bool,
+        projection: Option<Document>,
+        sort: Option<Document>,
+    ) -> CollectionResult<(Option<Document>, UpdateResult)> {
         if let Some(ref projection) = projection {
             super::crud::project_find(Vec::new(), projection)?;
         }
         self.session.with_savepoint(|| {
-            let before = self.find_one(filter.clone())?;
-            let image = if let Some(before) = before {
+            let before = self.find_one_sorted(filter.clone(), sort)?;
+            let (image, result) = if let Some(before) = before {
                 let id = before
                     .get("_id")
                     .cloned()
                     .ok_or(CollectionError::MissingIdError)?;
                 let id_filter = bson::doc! { "_id": id };
-                self.update_one(id_filter.clone(), update)?;
-                if return_after {
+                let result = self.update_one(id_filter.clone(), update)?;
+                let image = if return_after {
                     self.find_one(id_filter)?
                 } else {
                     Some(before)
-                }
+                };
+                (image, result)
             } else if upsert {
                 let doc = super::crud::build_upsert_document(&filter, &update)?;
-                self.insert_one(doc.clone())?;
-                return_after.then_some(doc)
+                let inserted = self.insert_one(doc.clone())?;
+                (
+                    return_after.then_some(doc),
+                    UpdateResult {
+                        matched_count: 0,
+                        modified_count: 0,
+                        upserted_id: Some(inserted.inserted_id),
+                    },
+                )
             } else {
-                None
+                (
+                    None,
+                    UpdateResult {
+                        matched_count: 0,
+                        modified_count: 0,
+                        upserted_id: None,
+                    },
+                )
             };
-            match (image, projection) {
+            let image = match (image, projection) {
                 (Some(doc), Some(projection)) => {
                     super::crud::project_find(vec![doc], &projection).map(|mut docs| docs.pop())
                 }
                 (image, _) => Ok(image),
-            }
+            }?;
+            Ok((image, result))
         })
     }
 
     pub fn find_one_and_replace(
         &self,
         filter: Document,
-        mut replacement: Document,
+        replacement: Document,
         upsert: bool,
         return_after: bool,
     ) -> CollectionResult<Option<Document>> {
+        self.find_one_and_replace_with_options(
+            filter,
+            replacement,
+            upsert,
+            return_after,
+            FindOptions::default(),
+        )
+        .map(|(image, _)| image)
+    }
+
+    pub fn find_one_and_replace_with_options(
+        &self,
+        filter: Document,
+        mut replacement: Document,
+        upsert: bool,
+        return_after: bool,
+        options: FindOptions,
+    ) -> CollectionResult<(Option<Document>, UpdateResult)> {
         if replacement.keys().any(|key| key.starts_with('$')) {
             return Err(CollectionError::UpdateError(
                 "replacement cannot contain update operators".into(),
             ));
         }
+        if let Some(ref projection) = options.projection {
+            super::crud::project_find(Vec::new(), projection)?;
+        }
         self.session.with_savepoint(|| {
-            let before = self.find_one(filter.clone())?;
+            let before = self.find_one_sorted(filter.clone(), options.sort)?;
             let existing_id = before.as_ref().and_then(|doc| doc.get("_id").cloned());
             let filter_id = super::extract_equality_fields(&filter).get("_id").cloned();
             if let Some(id) = existing_id.as_ref().or(filter_id.as_ref()) {
@@ -89,19 +146,67 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                 }
                 replacement.insert("_id", id.clone());
             }
-            if let Some(before) = before {
+            let (image, result) = if let Some(before) = before {
                 let id = existing_id.ok_or(CollectionError::MissingIdError)?;
-                self.delete_one(bson::doc! { "_id": id })?;
-                self.insert_one(replacement.clone())?;
-                Ok(Some(if return_after { replacement } else { before }))
+                let modified = u64::from(before != replacement);
+                if modified != 0 {
+                    self.delete_one(bson::doc! { "_id": id })?;
+                    self.insert_one(replacement.clone())?;
+                }
+                (
+                    Some(if return_after { replacement } else { before }),
+                    UpdateResult {
+                        matched_count: 1,
+                        modified_count: modified,
+                        upserted_id: None,
+                    },
+                )
             } else if upsert {
                 ensure_id(&mut replacement);
-                self.insert_one(replacement.clone())?;
-                Ok(return_after.then_some(replacement))
+                let inserted = self.insert_one(replacement.clone())?;
+                (
+                    return_after.then_some(replacement),
+                    UpdateResult {
+                        matched_count: 0,
+                        modified_count: 0,
+                        upserted_id: Some(inserted.inserted_id),
+                    },
+                )
             } else {
-                Ok(None)
-            }
+                (
+                    None,
+                    UpdateResult {
+                        matched_count: 0,
+                        modified_count: 0,
+                        upserted_id: None,
+                    },
+                )
+            };
+            let image = match (image, options.projection) {
+                (Some(doc), Some(projection)) => {
+                    super::crud::project_find(vec![doc], &projection)?.pop()
+                }
+                (image, _) => image,
+            };
+            Ok((image, result))
         })
+    }
+
+    fn find_one_sorted(
+        &self,
+        filter: Document,
+        sort: Option<Document>,
+    ) -> CollectionResult<Option<Document>> {
+        if let Some(sort) = sort {
+            Ok(
+                crate::aggregation::stages::stage_sort(self.find(filter)?, &Bson::Document(sort))
+                    .map_err(|e| CollectionError::Other(e.to_string()))?
+                    .into_iter()
+                    .next(),
+            )
+        } else {
+            self.find_one(filter)
+        }
     }
 
     pub fn find_one_and_delete(
@@ -113,15 +218,7 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
         if let Some(ref projection) = projection {
             super::crud::project_find(Vec::new(), projection)?;
         }
-        let doc = if let Some(sort) = sort {
-            let docs = self.find(filter)?;
-            crate::aggregation::stages::stage_sort(docs, &Bson::Document(sort))
-                .map_err(|e| CollectionError::Other(e.to_string()))?
-                .into_iter()
-                .next()
-        } else {
-            self.find_one(filter)?
-        };
+        let doc = self.find_one_sorted(filter, sort)?;
         let Some(doc) = doc else {
             return Ok(None);
         };

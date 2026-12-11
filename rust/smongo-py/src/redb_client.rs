@@ -73,12 +73,13 @@ pub struct RedbLocalClient {
     db: Option<Arc<Database<RedbBackend>>>,
     oplog_hub: Arc<smongo_engine::oplog::OplogHub>,
     txn_slot: RedbTxnSlot,
+    pub(crate) wire_dispatch_lock: Py<PyAny>,
 }
 
 #[pymethods]
 impl RedbLocalClient {
     #[new]
-    pub fn new(db_path: &str) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, db_path: &str) -> PyResult<Self> {
         let db = Database::open_namespaced(db_path)
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to open redb: {}", e)))?;
 
@@ -86,6 +87,7 @@ impl RedbLocalClient {
             db: Some(Arc::new(db)),
             oplog_hub: Arc::new(smongo_engine::oplog::OplogHub::new()),
             txn_slot: Arc::new(Mutex::new(None)),
+            wire_dispatch_lock: py.import("threading")?.getattr("RLock")?.call0()?.unbind(),
         })
     }
 
@@ -134,6 +136,10 @@ impl RedbLocalClient {
         ts.rollback_transaction()
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn wire_txn_active(&self) -> bool {
+        self.txn_slot.lock().is_some()
     }
 
     pub fn get_db(&self, py: Python<'_>, name: &str) -> PyResult<Py<RedbLocalDB>> {
@@ -1182,34 +1188,64 @@ impl RedbLocalCollection {
             .map(crate::bson_helpers::pydict_to_doc)
             .transpose()?;
         let sort = sort.map(crate::bson_helpers::pydict_to_doc).transpose()?;
-        let collection = self.engine_col()?;
-        let (image, result) = if replacement {
-            collection.find_one_and_replace_with_options(
-                query,
-                update,
-                UpdateOptions {
+        let guard = self.txn_slot.lock();
+        let (image, result) = if let Some(ref ts) = *guard {
+            let view = ts
+                .collection(&self.db.physical_collection_name(&self.name))
+                .map_err(|e| map_database_error(e, "collection"))?;
+            if replacement {
+                view.find_one_and_replace_with_options(
+                    query,
+                    update,
                     upsert,
-                    internal: false,
-                },
-                return_after,
-                FindOptions {
+                    return_after,
+                    FindOptions {
+                        projection,
+                        sort,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                view.find_one_and_update_with_options(
+                    query,
+                    update,
+                    upsert,
+                    return_after,
                     projection,
                     sort,
-                    ..Default::default()
-                },
-            )
+                )
+            }
         } else {
-            collection.find_one_and_update_with_options(
-                query,
-                update,
-                UpdateOptions {
-                    upsert,
-                    internal: false,
-                },
-                return_after,
-                projection,
-                sort,
-            )
+            drop(guard);
+            let collection = self.engine_col()?;
+            if replacement {
+                collection.find_one_and_replace_with_options(
+                    query,
+                    update,
+                    UpdateOptions {
+                        upsert,
+                        internal: false,
+                    },
+                    return_after,
+                    FindOptions {
+                        projection,
+                        sort,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                collection.find_one_and_update_with_options(
+                    query,
+                    update,
+                    UpdateOptions {
+                        upsert,
+                        internal: false,
+                    },
+                    return_after,
+                    projection,
+                    sort,
+                )
+            }
         }
         .map_err(|e| map_collection_error(e, "findAndModify"))?;
         let response = PyDict::new(py);

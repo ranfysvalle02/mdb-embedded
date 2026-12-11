@@ -369,6 +369,7 @@ pub struct ConnectionContext {
     #[pyo3(get, set)]
     pub last_plan_summary: String,
     txn_sessions: Mutex<HashMap<String, Py<PyAny>>>,
+    pub(crate) wire_transactions_allowed: bool,
     pub(crate) authenticated_user: Mutex<Option<String>>,
     pub(crate) authenticated_db: Mutex<Option<String>>,
     pub(crate) authenticated_roles: Mutex<Vec<(String, String)>>,
@@ -483,6 +484,7 @@ impl ConnectionContext {
         sync_mgr=None, session_registry=None, op_tracker=None,
         param_store=None, top_stats=None, profiler=None,
         log_buffer=None, conn_counter=None, free_monitoring=None,
+        wire_transactions_allowed=true,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -500,6 +502,7 @@ impl ConnectionContext {
         log_buffer: Option<&Bound<'_, PyAny>>,
         conn_counter: Option<&Bound<'_, PyAny>>,
         free_monitoring: Option<&Bound<'_, PyAny>>,
+        wire_transactions_allowed: bool,
     ) -> PyResult<Self> {
         let sr = match session_registry {
             Some(s) => s.clone().unbind(),
@@ -543,6 +546,7 @@ impl ConnectionContext {
 
         Ok(Self {
             local_client: local_client.clone().unbind(),
+            wire_transactions_allowed,
             connection_id,
             address: address.clone().unbind(),
             cursor_registry: cursor_registry.clone().unbind(),
@@ -628,7 +632,18 @@ impl ConnectionContext {
         Ok(list.unbind())
     }
 
-    fn start_transaction(&self, py: Python<'_>, lsid: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (lsid, txn_number=None))]
+    fn start_transaction(
+        &self,
+        py: Python<'_>,
+        lsid: &Bound<'_, PyAny>,
+        txn_number: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
+        if !self.wire_transactions_allowed {
+            return Err(PyRuntimeError::new_err(
+                "wire transactions require an exclusively owned client without sync",
+            ));
+        }
         let key = session_key(py, lsid)?;
         let mut sessions = self.txn_sessions.lock();
         if let Some(existing) = sessions.get(&key) {
@@ -640,13 +655,22 @@ impl ConnectionContext {
                 }
             }
         }
+        if let Some(number) = txn_number {
+            self.session_registry
+                .bind(py)
+                .call_method1("reserve_transaction_number", (lsid, number))?;
+        }
         let lc = self.local_client.bind(py);
         let cls = crate::cached_modules::smongo_storage_txn(py)?.getattr("TransactionSession")?;
         let storage_txn = cls.call1((lc,))?.unbind();
         storage_txn.bind(py).call_method0("activate")?;
 
-        let txn_number = TXN_NUMBER_GEN.fetch_add(1, Ordering::Relaxed);
-        let txn = Py::new(py, SessionTransaction::new(txn_number, storage_txn))?;
+        let standard = txn_number.is_some();
+        let txn_number =
+            txn_number.unwrap_or_else(|| TXN_NUMBER_GEN.fetch_add(1, Ordering::Relaxed));
+        let mut transaction = SessionTransaction::new(txn_number, storage_txn);
+        transaction.standard = standard;
+        let txn = Py::new(py, transaction)?;
         let txn_any = txn.clone_ref(py).into_any();
         sessions.insert(key, txn_any);
         Ok(txn.into_any())
@@ -700,6 +724,23 @@ impl ConnectionContext {
             }
             None => crate::wire_transactions::abort_active_transaction(py, None),
         }
+    }
+
+    fn abort_active_transactions(&self, py: Python<'_>) -> PyResult<()> {
+        let sessions: Vec<Py<PyAny>> = self
+            .txn_sessions
+            .lock()
+            .values()
+            .map(|t| t.clone_ref(py))
+            .collect();
+        for txn in sessions {
+            let bound = txn.bind(py);
+            let st = bound.cast::<SessionTransaction>()?;
+            if st.borrow().state == TransactionState::ACTIVE {
+                crate::wire_transactions::abort_active_transaction(py, Some(st))?;
+            }
+        }
+        Ok(())
     }
 
     #[getter]

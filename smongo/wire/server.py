@@ -166,6 +166,8 @@ class WireServer:
             self._server_socket: socket.socket | None = None
             self._accept_thread: threading.Thread | None = None
             self._conn_threads: set[threading.Thread] = set()
+            self._conn_sockets: set[socket.socket] = set()
+            self._conn_lock = threading.Lock()
             self._conn_id_gen = count(1)
             self._conn_semaphore = threading.Semaphore(max_connections)
 
@@ -209,8 +211,18 @@ class WireServer:
                 pass
         if self._accept_thread:
             self._accept_thread.join(timeout=3)
-        for t in self._conn_threads:
+        with self._conn_lock:
+            sockets = list(self._conn_sockets)
+            threads = list(self._conn_threads)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for t in threads:
             t.join(timeout=2)
+        if any(t.is_alive() for t in threads):
+            raise RuntimeError("wire server stopped with active connection threads")
         log.info("Wire server stopped")
 
     def serve_forever(self) -> None:
@@ -269,8 +281,10 @@ class WireServer:
                 daemon=True,
                 name=f"wire-conn-{conn_id}",
             )
-            self._conn_threads.add(t)
-            t.start()
+            with self._conn_lock:
+                self._conn_threads.add(t)
+                self._conn_sockets.add(client_sock)
+                t.start()
 
     @staticmethod
     def _recv_exact(sock: socket.socket, nbytes: int) -> bytes | None:
@@ -300,6 +314,7 @@ class WireServer:
             log_buffer=self._log_buffer,
             conn_counter=self._conn_counter,
             free_monitoring=self._free_monitoring,
+            wire_transactions_allowed=self._owns_local_client and self._sync_mgr is None,
         )
         req_id_gen = count(1)
 
@@ -335,9 +350,15 @@ class WireServer:
         except Exception:
             log.exception("Error in connection #%d", conn_id)
         finally:
+            try:
+                ctx.abort_active_transactions()
+            except Exception:
+                log.exception("Failed to abort transactions for connection #%d", conn_id)
             self._conn_counter.disconnect()
             self._conn_semaphore.release()
-            self._conn_threads.discard(threading.current_thread())
+            with self._conn_lock:
+                self._conn_threads.discard(threading.current_thread())
+                self._conn_sockets.discard(sock)
             try:
                 sock.close()
             except OSError:

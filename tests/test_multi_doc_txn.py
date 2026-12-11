@@ -167,14 +167,20 @@ class TestAtomicity:
         txn.rollback()
         assert [v.bid for v in coll.get_by_id("item")["values"]] == [v.bid for v in values]
 
-    def test_decimal128_unique_index_checks_pending_transaction_writes(self, client, db):
+    @pytest.mark.parametrize(
+        "first,second",
+        [(Decimal128("1.00"), 1), ({"nested": [Decimal128("1.00")]}, {"nested": [1]})],
+    )
+    def test_decimal128_unique_index_checks_pending_transaction_writes(
+        self, client, db, first, second
+    ):
         coll = db.collection("decimal_unique")
         coll.create_index("key", unique=True)
         txn = TransactionSession(client)
         txn.activate()
-        coll.insert_one({"_id": "first", "key": Decimal128("1.00")})
+        coll.insert_one({"_id": "first", "key": first})
         with pytest.raises(DuplicateKeyError, match="duplicate key"):
-            coll.insert_one({"_id": "second", "key": 1})
+            coll.insert_one({"_id": "second", "key": second})
         txn.rollback()
         assert coll.find_one({"_id": "first"}) is None
         assert coll.find_one({"_id": "second"}) is None

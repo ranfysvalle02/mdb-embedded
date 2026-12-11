@@ -44,6 +44,7 @@ struct ServerState {
     conn_counter: Py<PyAny>,
     free_monitoring: Py<PyAny>,
     sync_mgr: Py<PyAny>,
+    wire_transactions_allowed: bool,
     // Cached dispatch infrastructure (initialized once, avoids per-message py.import())
     handlers: Py<PyDict>,
     make_error_fn: Py<PyAny>,
@@ -176,6 +177,7 @@ impl RustWireServer {
             } else {
                 sync_mgr.clone().unbind()
             },
+            wire_transactions_allowed: owns_local_client && sync_mgr.is_none(),
             handlers,
             make_error_fn,
             error_response_fn,
@@ -255,7 +257,7 @@ impl RustWireServer {
         }
 
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(std::time::Duration::from_secs(3));
+            py.detach(|| rt.shutdown_timeout(std::time::Duration::from_secs(3)));
         }
         Ok(())
     }
@@ -353,6 +355,26 @@ async fn accept_loop(
     Ok(())
 }
 
+struct ConnectionCleanup {
+    ctx: Option<Py<ConnectionContext>>,
+    counter: Py<PyAny>,
+}
+
+impl Drop for ConnectionCleanup {
+    fn drop(&mut self) {
+        Python::attach(|py| {
+            if let Some(ctx) = &self.ctx {
+                if let Err(err) = ctx.bind(py).call_method0("abort_active_transactions") {
+                    log::error!("failed to abort transactions on connection close: {err}");
+                }
+            }
+            if let Err(err) = self.counter.bind(py).call_method0("disconnect") {
+                log::error!("failed to update connection counter: {err}");
+            }
+        });
+    }
+}
+
 async fn connection_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     state: Arc<ServerState>,
     mut stream: S,
@@ -368,11 +390,15 @@ async fn connection_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
             .ok()
             .map(|ctx| ctx.unbind())
     });
+    let cleanup = Python::attach(|py| ConnectionCleanup {
+        ctx: ctx_handle,
+        counter: state.conn_counter.clone_ref(py),
+    });
 
     let mut buf = BytesMut::with_capacity(64 * 1024);
     let mut req_id_gen: i64 = 1;
 
-    loop {
+    'connection: loop {
         if state.shutdown.load(Ordering::Relaxed) {
             break;
         }
@@ -393,11 +419,7 @@ async fn connection_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         while buf.len() >= 4 {
             let msg_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
             if !(HEADER_SIZE..=MAX_MSG_SIZE).contains(&msg_len) {
-                Python::attach(|py| {
-                    let cc = state.conn_counter.bind(py);
-                    let _ = cc.call_method0("disconnect");
-                });
-                return;
+                break 'connection;
             }
             if buf.len() < msg_len {
                 break; // need more data
@@ -408,7 +430,7 @@ async fn connection_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 i32::from_le_bytes([msg_data[12], msg_data[13], msg_data[14], msg_data[15]]);
 
             let response_bytes: Option<Vec<u8>> = Python::attach(|py| -> Option<Vec<u8>> {
-                let ctx = ctx_handle.as_ref()?.bind(py);
+                let ctx = cleanup.ctx.as_ref()?.bind(py);
                 handle_message(py, &state, &msg_data, op_code, ctx, &mut req_id_gen)
                     .ok()
                     .flatten()
@@ -416,16 +438,11 @@ async fn connection_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
             if let Some(resp) = response_bytes {
                 if stream.write_all(&resp).await.is_err() {
-                    break;
+                    break 'connection;
                 }
             }
         }
     }
-
-    Python::attach(|py| {
-        let cc = state.conn_counter.bind(py);
-        let _ = cc.call_method0("disconnect");
-    });
 }
 
 fn handle_message(
@@ -641,6 +658,7 @@ fn create_connection_context<'py>(
         Some(state.log_buffer.bind(py)),
         Some(state.conn_counter.bind(py)),
         Some(state.free_monitoring.bind(py)),
+        state.wire_transactions_allowed,
     )?;
     ctx.cached = Some(Arc::clone(&state.cached_imports));
     Bound::new(py, ctx)

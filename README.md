@@ -21,18 +21,25 @@
 > projections, and PyMongo's `ReturnDocument` values (as well as the existing
 > `"before"` / `"after"` strings). Local find-and-update and
 > find-and-replace also support multi-document transactions. Wire-protocol
-> find-and-update and find-and-replace remain unsupported inside them, as do
-> regular update upserts. Outside multi-document transactions, wire-protocol
-> update and replacement upserts execute in a single storage transaction.
+> find-and-update, find-and-replace, and find-and-delete support transactions
+> on a server that exclusively owns its client and has no sync manager.
+> Transactions are rejected when the wire server shares an embedded client or
+> uses sync. Wire commands are serialized, and while a transaction is active,
+> other wire sessions receive an error rather than accessing its uncommitted
+> changes. Some operations,
+> including wire `find` and regular update upserts, remain unsupported in
+> multi-document transactions. Outside transactions, wire-protocol update and
+> replacement upserts execute in a single storage transaction.
 > Other PyMongo options and projection expressions are not supported locally.
 > Upsert inserts seed direct equality
 > top-level fields from the filter; complex filter equality extraction is not
 > supported.
 >
-> Unique indexes compare scalar Decimal128, integer, and double values exactly;
-> numeric equivalence inside indexed arrays or embedded documents is not
-> supported. Existing indexes containing numerically equivalent Decimal128
-> values may require duplicate resolution and rebuilding.
+> Unique indexes compare Decimal128, integer, and double values exactly,
+> including inside whole indexed arrays and embedded documents. Array indexes
+> are not MongoDB multikey indexes: overlapping elements and scalar values are
+> not checked for uniqueness. Existing indexes containing numerically
+> equivalent values may require duplicate resolution and rebuilding.
 
 For example, using a local store:
 

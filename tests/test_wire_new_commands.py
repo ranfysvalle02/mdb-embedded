@@ -1,6 +1,8 @@
 """Tests for real wire protocol command implementations (no stubs)."""
 
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from bson import Binary
@@ -8,6 +10,7 @@ from bson import Binary
 from smongo.wire.commands import dispatch
 from smongo.wire.context import ConnectionContext
 from smongo.wire.cursors import CursorRegistry
+from smongo.wire.sessions import SessionRegistry
 
 
 @pytest.fixture
@@ -93,6 +96,210 @@ class TestGetLastError:
 
 
 class TestTransactions:
+    def test_completed_transaction_number_cannot_be_reused_on_another_connection(
+        self, local_client, cursor_registry
+    ):
+        registry = SessionRegistry()
+        first = ConnectionContext(
+            local_client, 1, ("127.0.0.1", 50000), cursor_registry, session_registry=registry
+        )
+        second = ConnectionContext(
+            local_client, 2, ("127.0.0.1", 50001), cursor_registry, session_registry=registry
+        )
+        lsid = _make_lsid()
+        command = {
+            "findAndModify": "txn_replay",
+            "query": {"_id": "item"},
+            "update": {"$inc": {"value": 1}},
+            "upsert": True,
+            "startTransaction": True,
+            "autocommit": False,
+            "txnNumber": 5,
+            "lsid": lsid,
+            "$db": "test",
+        }
+        assert dispatch(first, command)["ok"] == 1
+        assert (
+            dispatch(
+                first,
+                {
+                    "commitTransaction": 1,
+                    "autocommit": False,
+                    "txnNumber": 5,
+                    "lsid": lsid,
+                    "$db": "test",
+                },
+            )["ok"]
+            == 1
+        )
+        response = dispatch(second, dict(command))
+        assert response["ok"] == 0
+        assert response["code"] == 251
+        assert second.get_collection("test", "txn_replay").find_one({"_id": "item"})["value"] == 1
+        command["txnNumber"] = 6
+        assert dispatch(second, command)["ok"] == 1
+        assert (
+            dispatch(
+                second,
+                {
+                    "abortTransaction": 1,
+                    "autocommit": False,
+                    "txnNumber": 6,
+                    "lsid": lsid,
+                    "$db": "test",
+                },
+            )["ok"]
+            == 1
+        )
+
+    def test_transaction_start_waits_for_inflight_command(self, ctx, cursor_registry, monkeypatch):
+        from smongo.wire.commands import _HANDLERS
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def delayed_insert(context, _command, _sequences):
+            entered.set()
+            assert release.wait(5)
+            context.get_collection("test", "dispatch_race").insert_one({"_id": "outside"})
+            return {"ok": 1}
+
+        monkeypatch.setitem(_HANDLERS, "delayedInsert", delayed_insert)
+        other = ConnectionContext(ctx.local_client, 2, ("127.0.0.1", 50001), cursor_registry)
+        lsid = _make_lsid()
+        start_entered = threading.Event()
+
+        def start_transaction():
+            start_entered.set()
+            return dispatch(
+                other,
+                {
+                    "findAndModify": "dispatch_race",
+                    "query": {"_id": "inside"},
+                    "update": {"$set": {"value": 1}},
+                    "upsert": True,
+                    "startTransaction": True,
+                    "autocommit": False,
+                    "txnNumber": 1,
+                    "lsid": lsid,
+                    "$db": "test",
+                },
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            slow = pool.submit(dispatch, ctx, {"delayedInsert": 1, "$db": "test"})
+            try:
+                assert entered.wait(5)
+                start = pool.submit(start_transaction)
+                assert start_entered.wait(5)
+                with pytest.raises(TimeoutError):
+                    start.result(timeout=0.25)
+            finally:
+                release.set()
+            assert slow.result(timeout=5)["ok"] == 1
+            assert start.result(timeout=5)["ok"] == 1
+        assert (
+            dispatch(
+                other,
+                {
+                    "abortTransaction": 1,
+                    "$db": "test",
+                    "lsid": lsid,
+                    "txnNumber": 1,
+                    "autocommit": False,
+                },
+            )["ok"]
+            == 1
+        )
+        coll = ctx.get_collection("test", "dispatch_race")
+        assert coll.find_one({"_id": "outside"}) is not None
+        assert coll.find_one({"_id": "inside"}) is None
+
+    def test_find_and_modify_transaction_replacement_upsert_metadata(self, ctx):
+        lsid = _make_lsid()
+        common = {"$db": "test", "lsid": lsid, "autocommit": False, "txnNumber": 1}
+        response = dispatch(
+            ctx,
+            {
+                "findAndModify": "txn_replacement",
+                "query": {"_id": "new"},
+                "update": {"value": 2},
+                "upsert": True,
+                "new": True,
+                "startTransaction": True,
+                **common,
+            },
+        )
+        assert response["ok"] == 1
+        assert response["value"] == {"_id": "new", "value": 2}
+        assert response["lastErrorObject"]["updatedExisting"] is False
+        assert response["lastErrorObject"]["upserted"] == "new"
+        assert dispatch(ctx, {"commitTransaction": 1, **common})["ok"] == 1
+        assert ctx.get_collection("test", "txn_replacement").find_one({"_id": "new"}) == {
+            "_id": "new",
+            "value": 2,
+        }
+
+    def test_standard_transaction_rejects_mismatched_metadata(self, ctx):
+        lsid = _make_lsid()
+        command = {
+            "findAndModify": "txn_metadata",
+            "query": {"_id": "item"},
+            "update": {"$set": {"value": 1}},
+            "upsert": True,
+            "startTransaction": True,
+            "autocommit": False,
+            "txnNumber": 7,
+            "lsid": lsid,
+            "$db": "test",
+        }
+        assert dispatch(ctx, command)["ok"] == 1
+        for overrides in (
+            {"lsid": _make_lsid(), "txnNumber": 7, "autocommit": False},
+            {"lsid": lsid, "txnNumber": 8, "autocommit": False},
+            {"lsid": lsid},
+            {"lsid": lsid, "txnNumber": 7, "autocommit": False, "startTransaction": True},
+        ):
+            assert dispatch(ctx, {"commitTransaction": 1, "$db": "test", **overrides})["ok"] == 0
+        assert (
+            dispatch(
+                ctx,
+                {
+                    "abortTransaction": 1,
+                    "$db": "test",
+                    "lsid": lsid,
+                    "txnNumber": 7,
+                    "autocommit": False,
+                },
+            )["ok"]
+            == 1
+        )
+        assert ctx.get_collection("test", "txn_metadata").find_one({"_id": "item"}) is None
+
+    def test_find_and_modify_transaction_commit(self, ctx):
+        coll = ctx.get_collection("test", "txn_find_modify")
+        coll.insert_many([{"_id": "a", "seq": 1}, {"_id": "b", "seq": 2}])
+        lsid = _make_lsid()
+        assert dispatch(ctx, {"startTransaction": 1, "$db": "test", "lsid": lsid})["ok"] == 1
+        response = dispatch(
+            ctx,
+            {
+                "findAndModify": "txn_find_modify",
+                "query": {},
+                "sort": {"seq": -1},
+                "update": {"$set": {"changed": True}},
+                "fields": {"_id": 1, "changed": 1},
+                "new": True,
+                "$db": "test",
+                "lsid": lsid,
+            },
+        )
+        assert response["ok"] == 1
+        assert response["value"] == {"_id": "b", "changed": True}
+        assert response["lastErrorObject"]["updatedExisting"] is True
+        assert dispatch(ctx, {"commitTransaction": 1, "$db": "test", "lsid": lsid})["ok"] == 1
+        assert coll.find_one({"_id": "b"})["changed"] is True
+
     def test_start_requires_lsid(self, ctx):
         resp = dispatch(ctx, {"startTransaction": 1, "$db": "test"})
         assert resp["ok"] == 0

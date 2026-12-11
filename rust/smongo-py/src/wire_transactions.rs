@@ -34,6 +34,8 @@ pub struct SessionTransaction {
     #[pyo3(get)]
     pub txn_number: i64,
     #[pyo3(get)]
+    pub standard: bool,
+    #[pyo3(get)]
     pub start_time: f64,
     #[pyo3(get)]
     pub txn_session: Py<PyAny>,
@@ -47,6 +49,7 @@ impl SessionTransaction {
         Self {
             state: TransactionState::ACTIVE,
             txn_number,
+            standard: false,
             start_time: 0.0, // monotonic epoch — matches Python's time.monotonic()
             txn_session,
             _start_instant: Instant::now(),

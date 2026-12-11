@@ -144,6 +144,20 @@ pub fn rs_dispatch(
     audit_mod: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let ctx_typed: &Bound<'_, ConnectionContext> = ctx.cast()?;
+    let client = ctx_typed.borrow().local_client_typed(py)?;
+    let dispatch_lock = client.borrow(py).wire_dispatch_lock.clone_ref(py);
+    dispatch_lock.bind(py).call_method0("acquire")?;
+    struct DispatchGuard(Py<PyAny>);
+    impl Drop for DispatchGuard {
+        fn drop(&mut self) {
+            Python::attach(|py| {
+                if let Err(err) = self.0.bind(py).call_method0("release") {
+                    log::error!("failed to release wire dispatch lock: {err}");
+                }
+            });
+        }
+    }
+    let _dispatch_guard = DispatchGuard(dispatch_lock);
 
     // Lazy-init CachedImports when the context was not created by
     // RustWireServer (Python wire server path, tests).  This is a
@@ -193,6 +207,102 @@ pub fn rs_dispatch(
         return make_error_fn
             .call1(("CommandNotFound", format!("no such command: '{cmd_name}'")))
             .map(|r| r.unbind());
+    }
+
+    let standard_transaction = match command_doc.get_item("autocommit")? {
+        Some(value) => !value.extract::<bool>()?,
+        None => false,
+    };
+    let active = ctx_typed
+        .borrow()
+        .local_client_typed(py)?
+        .borrow(py)
+        .wire_txn_active();
+    let health_check = matches!(
+        cmd_name.as_str(),
+        "hello" | "isMaster" | "ismaster" | "ping"
+    );
+    if !health_check {
+        if active {
+            let session = match lsid.as_ref() {
+                Some(id) if !id.is_none() => ctx.call_method1("get_transaction", (id,))?,
+                _ => py.None().into_bound(py),
+            };
+            if session.is_none() {
+                return make_error_fn
+                    .call1((
+                        "NoSuchTransaction",
+                        "another connection or session owns the active transaction",
+                    ))
+                    .map(|r| r.unbind());
+            }
+            if command_doc
+                .get_item("startTransaction")?
+                .map(|value| value.is_truthy())
+                .transpose()?
+                .unwrap_or(false)
+                && standard_transaction
+            {
+                return make_error_fn
+                    .call1(("IllegalOperation", "transaction already in progress"))
+                    .map(|r| r.unbind());
+            }
+            if standard_transaction {
+                let Some(number) = command_doc.get_item("txnNumber")? else {
+                    return make_error_fn
+                        .call1(("InvalidOptions", "transaction requires txnNumber"))
+                        .map(|r| r.unbind());
+                };
+                let number = number.extract::<i64>()?;
+                if session.getattr("txn_number")?.extract::<i64>()? != number {
+                    return make_error_fn
+                        .call1((
+                            "NoSuchTransaction",
+                            "transaction number does not match the active transaction",
+                        ))
+                        .map(|r| r.unbind());
+                }
+            } else if session.getattr("standard")?.extract::<bool>()? {
+                return make_error_fn
+                    .call1((
+                        "NoSuchTransaction",
+                        "transaction command requires autocommit=false",
+                    ))
+                    .map(|r| r.unbind());
+            }
+        } else if standard_transaction {
+            let start = command_doc
+                .get_item("startTransaction")?
+                .map(|value| value.is_truthy())
+                .transpose()?
+                .unwrap_or(false);
+            if !start {
+                return make_error_fn
+                    .call1(("NoSuchTransaction", "no transaction in progress"))
+                    .map(|r| r.unbind());
+            }
+            let Some(ref id) = lsid else {
+                return make_error_fn
+                    .call1(("InvalidOptions", "transaction requires lsid"))
+                    .map(|r| r.unbind());
+            };
+            let Some(number) = command_doc.get_item("txnNumber")? else {
+                return make_error_fn
+                    .call1(("InvalidOptions", "transaction requires txnNumber"))
+                    .map(|r| r.unbind());
+            };
+            if let Err(err) = ctx.call_method1("start_transaction", (id, number.extract::<i64>()?))
+            {
+                let code = if err.is_instance_of::<crate::wire_transactions::TransactionError>(py) {
+                    "NoSuchTransaction"
+                } else {
+                    "IllegalOperation"
+                };
+                return make_error_fn
+                    .call1((code, err.to_string()))
+                    .map(|r| r.unbind());
+            }
+        }
     }
 
     // Global "command" counter: every dispatched command increments this.
@@ -319,7 +429,36 @@ pub fn rs_dispatch(
     }
     ctx_typed.borrow_mut().last_plan_summary = String::new();
 
+    if handler_result.is_err()
+        && standard_transaction
+        && !matches!(cmd_name.as_str(), "commitTransaction" | "abortTransaction")
+    {
+        if let Some(ref id) = lsid {
+            ctx.call_method1("abort_transaction", (id,))?;
+        }
+    }
     let resp = handler_result?;
+    if standard_transaction
+        && !matches!(cmd_name.as_str(), "commitTransaction" | "abortTransaction")
+    {
+        if let Ok(doc) = resp.cast::<PyDict>() {
+            let failed = !doc
+                .get_item("ok")?
+                .map(|v| v.is_truthy())
+                .transpose()?
+                .unwrap_or(true)
+                || doc
+                    .get_item("writeErrors")?
+                    .map(|v| v.is_truthy())
+                    .transpose()?
+                    .unwrap_or(false);
+            if failed {
+                if let Some(ref id) = lsid {
+                    ctx.call_method1("abort_transaction", (id,))?;
+                }
+            }
+        }
+    }
 
     // Audit logging
     let audit_fallback;

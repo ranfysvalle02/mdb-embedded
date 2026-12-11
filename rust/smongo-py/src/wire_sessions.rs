@@ -24,6 +24,7 @@ struct SessionEntry {
     _session_id: Py<PyAny>,
     _created_at: Instant,
     last_use: Instant,
+    last_txn_number: Option<i64>,
 }
 
 struct Inner {
@@ -169,6 +170,7 @@ impl SessionRegistry {
                 _session_id: sid.clone().unbind(),
                 _created_at: Instant::now(),
                 last_use: Instant::now(),
+                last_txn_number: None,
             },
         );
         Ok(sid.unbind())
@@ -189,9 +191,25 @@ impl SessionRegistry {
                     _session_id: lsid.clone().unbind(),
                     _created_at: Instant::now(),
                     last_use: Instant::now(),
+                    last_txn_number: None,
                 },
             );
         }
+        Ok(())
+    }
+
+    fn reserve_transaction_number(&self, lsid: &Bound<'_, PyAny>, number: i64) -> PyResult<()> {
+        let key = extract_key(lsid)?;
+        let mut inner = self.inner.lock();
+        let entry = inner.sessions.get_mut(&key).ok_or_else(|| {
+            TooManySessions::new_err("cannot start transaction: session is not registered")
+        })?;
+        if entry.last_txn_number.is_some_and(|last| number <= last) {
+            return Err(crate::wire_transactions::TransactionError::new_err(
+                "transaction number must be greater than the previous transaction number",
+            ));
+        }
+        entry.last_txn_number = Some(number);
         Ok(())
     }
 

@@ -4,6 +4,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 from bson import Decimal128
@@ -17,6 +18,8 @@ from pymongo.errors import (
     ServerSelectionTimeoutError,
 )
 
+from smongo._smongo_core import RedbLocalClient
+from smongo.sync.manager import SyncManager
 from smongo.wire.server import WireServer
 
 
@@ -73,6 +76,109 @@ def coll(db):
     global _coll_counter
     _coll_counter += 1
     return db[f"items_{_coll_counter}"]
+
+
+@pytest.mark.parametrize("rust_server", [False, True])
+def test_wire_transaction_rejects_shared_embedded_client(tmp_path, rust_server):
+    native = RedbLocalClient(str(tmp_path / "shared"))
+    port = _find_free_port()
+    options = {"auth_required": False} if rust_server else {}
+    server = WireServer(local_client=native, host="127.0.0.1", port=port, **options)
+    server.start()
+    _wait_for_port("127.0.0.1", port)
+    client = PyMongoClient(f"mongodb://127.0.0.1:{port}/?directConnection=true")
+    try:
+        with client.start_session() as session:
+            session.start_transaction()
+            with pytest.raises(OperationFailure, match="exclusively owned"):
+                client.db.items.find_one_and_update(
+                    {"_id": "private"}, {"$set": {"value": 1}}, upsert=True, session=session
+                )
+        assert native.get_db("db").get_collection("items").find_one({"_id": "private"}) is None
+    finally:
+        client.close()
+        server.stop()
+        native.close()
+
+
+@pytest.mark.parametrize("rust_server", [False, True])
+def test_wire_transaction_rejects_sync_enabled_server(tmp_path, rust_server):
+    sync = Mock(spec=SyncManager)
+    port = _find_free_port()
+    options = {"auth_required": False} if rust_server else {}
+    server = WireServer(str(tmp_path / "sync"), host="127.0.0.1", port=port, sync=sync, **options)
+    server.start()
+    _wait_for_port("127.0.0.1", port)
+    client = PyMongoClient(f"mongodb://127.0.0.1:{port}/?directConnection=true")
+    try:
+        with client.start_session() as session:
+            session.start_transaction()
+            with pytest.raises(OperationFailure, match="without sync"):
+                client.db.items.find_one_and_update(
+                    {"_id": "private"}, {"$set": {"value": 1}}, upsert=True, session=session
+                )
+        assert client.db.items.find_one({"_id": "private"}) is None
+    finally:
+        client.close()
+        server.stop()
+
+
+@pytest.mark.parametrize("rust_server", [False, True])
+def test_wire_transaction_aborts_on_disconnect(tmp_path, rust_server):
+    port = _find_free_port()
+    options = {"auth_required": False} if rust_server else {}
+    server = WireServer(str(tmp_path / "disconnect"), host="127.0.0.1", port=port, **options)
+    server.start()
+    _wait_for_port("127.0.0.1", port)
+    uri = f"mongodb://127.0.0.1:{port}/?directConnection=true"
+    owner = PyMongoClient(uri)
+    other = PyMongoClient(uri)
+    try:
+        session = owner.start_session()
+        session.start_transaction()
+        owner.db.items.find_one_and_update(
+            {"_id": "private"}, {"$set": {"value": 1}}, upsert=True, session=session
+        )
+        owner.close()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                result = other.db.items.find_one({"_id": "private"})
+                break
+            except OperationFailure as exc:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("disconnected transaction was not released") from exc
+                time.sleep(0.05)
+        assert result is None
+    finally:
+        owner.close()
+        other.close()
+        server.stop()
+
+
+@pytest.mark.parametrize("rust_server", [False, True])
+def test_wire_server_stop_aborts_active_transaction(tmp_path, rust_server):
+    port = _find_free_port()
+    options = {"auth_required": False} if rust_server else {}
+    server = WireServer(str(tmp_path / "shutdown"), host="127.0.0.1", port=port, **options)
+    server.start()
+    _wait_for_port("127.0.0.1", port)
+    client = PyMongoClient(f"mongodb://127.0.0.1:{port}/?directConnection=true")
+    try:
+        session = client.start_session()
+        session.start_transaction()
+        client.db.items.find_one_and_update(
+            {"_id": "private"}, {"$set": {"value": 1}}, upsert=True, session=session
+        )
+        server.stop()
+        assert not server._local_client.wire_txn_active()
+        assert (
+            server._local_client.get_db("db").get_collection("items").find_one({"_id": "private"})
+            is None
+        )
+    finally:
+        client.close()
+        server.stop()
 
 
 class TestPymongoCRUD:
@@ -174,6 +280,60 @@ class TestPymongoFindAdvanced:
 
 
 class TestPymongoFindAndModify:
+    def test_find_and_modify_transaction_isolation_commit_and_abort(self, client, wire_env, coll):
+        server, port = wire_env
+        other = PyMongoClient(
+            f"mongodb://127.0.0.1:{port}/?directConnection=true",
+            serverSelectionTimeoutMS=5000,
+        )
+        try:
+            with client.start_session() as session:
+                session.start_transaction()
+                assert (
+                    coll.find_one_and_update(
+                        {"_id": "item"},
+                        {"$set": {"owner": "alice", "seq": 2}},
+                        upsert=True,
+                        return_document=ReturnDocument.AFTER,
+                        session=session,
+                    )["_id"]
+                    == "item"
+                )
+                with pytest.raises(OperationFailure, match="another connection or session"):
+                    other[coll.database.name][coll.name].find_one_and_delete({"_id": "item"})
+                session.commit_transaction()
+            assert coll.find_one({"_id": "item"})["owner"] == "alice"
+            with client.start_session() as session:
+                session.start_transaction()
+                assert (
+                    coll.find_one_and_replace({"_id": "item"}, {"owner": "bob"}, session=session)[
+                        "owner"
+                    ]
+                    == "alice"
+                )
+                session.abort_transaction()
+            assert coll.find_one({"_id": "item"})["owner"] == "alice"
+        finally:
+            other.close()
+
+    def test_find_and_modify_transaction_sort_projection_and_error_abort(self, client, coll):
+        coll.create_index("key", unique=True)
+        coll.insert_many([{"_id": "a", "key": 1, "seq": 1}, {"_id": "b", "key": 2, "seq": 2}])
+        with client.start_session() as session:
+            session.start_transaction()
+            image = coll.find_one_and_update(
+                {},
+                {"$set": {"tag": "changed"}},
+                sort=[("seq", -1)],
+                projection={"_id": 1, "tag": 1},
+                return_document=ReturnDocument.AFTER,
+                session=session,
+            )
+            assert image == {"_id": "b", "tag": "changed"}
+            with pytest.raises(DuplicateKeyError):
+                coll.find_one_and_replace({"_id": "b"}, {"key": 1}, session=session)
+        assert coll.find_one({"_id": "b"}) == {"_id": "b", "key": 2, "seq": 2}
+
     def test_decimal_unique_index_rejects_equivalent_upsert(self, coll):
         coll.create_index("key", unique=True)
         coll.insert_one({"_id": "first", "key": Decimal128("1.00")})

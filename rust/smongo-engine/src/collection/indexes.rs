@@ -66,6 +66,54 @@ fn numeric_key(value: &Bson) -> CollectionResult<Option<String>> {
     Ok(Some(number.normalized().to_string()))
 }
 
+fn canonical_index_value(
+    value: &Bson,
+    collation: Option<&crate::collation::Collation>,
+) -> CollectionResult<Bson> {
+    let mut tagged = Document::new();
+    if let Some(number) = numeric_key(value)? {
+        tagged.insert("number", number);
+    } else {
+        match value {
+            Bson::Array(values) => {
+                let values = values
+                    .iter()
+                    .map(|value| canonical_index_value(value, collation))
+                    .collect::<CollectionResult<Vec<_>>>()?;
+                tagged.insert("array", values);
+            }
+            Bson::Document(fields) => {
+                let mut values = Vec::with_capacity(fields.len());
+                for (key, value) in fields {
+                    values.push(Bson::Document(bson::doc! {
+                        "key": key,
+                        "value": canonical_index_value(value, collation)?,
+                    }));
+                }
+                tagged.insert("document", values);
+            }
+            Bson::String(value) => match collation {
+                Some(collation) => {
+                    tagged.insert(
+                        "string",
+                        Bson::Binary(bson::Binary {
+                            subtype: bson::spec::BinarySubtype::Generic,
+                            bytes: collation.index_key_bytes(value),
+                        }),
+                    );
+                }
+                None => {
+                    tagged.insert("value", value.clone());
+                }
+            },
+            other => {
+                tagged.insert("value", other.clone());
+            }
+        }
+    }
+    Ok(Bson::Document(tagged))
+}
+
 impl<S: StorageSession> Collection<S> {
     // ============================================================
     // INDEX OPERATIONS
@@ -446,6 +494,9 @@ impl<S: StorageSession> Collection<S> {
                 (Some(Bson::Double(a)), Some(Bson::Double(b))) => {
                     a == b || (a.is_nan() && b.is_nan())
                 }
+                (Some(a @ (Bson::Array(_) | Bson::Document(_))), Some(b)) => {
+                    canonical_index_value(a, collation)? == canonical_index_value(b, collation)?
+                }
                 (Some(a), Some(b)) => match (numeric_key(a)?, numeric_key(b)?) {
                     (Some(a), Some(b)) => a == b,
                     (None, None) => a == b,
@@ -469,22 +520,7 @@ impl<S: StorageSession> Collection<S> {
         for field in keys.keys() {
             let mut item = Document::new();
             if let Some(value) = crate::paths::get_value(document, field) {
-                if let Some(numeric) = numeric_key(value)? {
-                    item.insert("numeric", numeric);
-                    fields.push(Bson::Document(item));
-                    continue;
-                }
-                let normalized = match value {
-                    Bson::String(s) => match collation {
-                        Some(c) => Bson::Binary(bson::Binary {
-                            subtype: bson::spec::BinarySubtype::Generic,
-                            bytes: c.index_key_bytes(s),
-                        }),
-                        None => value.clone(),
-                    },
-                    _ => value.clone(),
-                };
-                item.insert("value", normalized);
+                item.insert("value", canonical_index_value(value, collation)?);
             }
             fields.push(Bson::Document(item));
         }

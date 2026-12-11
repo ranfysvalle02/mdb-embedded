@@ -23,14 +23,22 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   integer, and double values, including during index builds and rebuilds.
 - Local find-and-update and find-and-replace support multi-document transactions.
   Failed transactional writes restore their staged index and document changes.
+- Unique indexes compare numeric values recursively in indexed documents and
+  whole arrays, including during builds and rebuilds.
+- Wire find-and-modify update and replacement operations support transactions,
+  including sorting, projections, upserts and rollback on write errors.
+- Wire transactions reject other sessions, and are aborted on disconnect.
 
 ### Known limitations
 
-- Unique-index numeric equivalence inside arrays and embedded documents remains
-  unsupported. Existing indexes containing equivalent Decimal128 values may
-  require duplicate resolution and rebuilding. Wire find-and-update and
-  find-and-replace, and regular update upserts, remain unsupported inside
-  multi-document transactions.
+- Wire transactions require a server-owned client without sync. Other wire
+  sessions receive an error while a transaction is active, and wire command
+  dispatch is serialized. Wire `find` and regular update upserts remain
+  unsupported in transactions.
+- Array indexes use whole array values rather than MongoDB multikey entries;
+  overlapping elements or scalar values are not enforced as unique.
+- Existing indexes containing newly equivalent numeric values may require
+  duplicate resolution and rebuilding.
 
 ## [2.0.2] — 2026-12-11
 

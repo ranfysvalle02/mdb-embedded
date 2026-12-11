@@ -25,6 +25,7 @@ fn lookup_error(name: &str) -> (i32, &'static str) {
         "OperationFailed" => (96, "OperationFailed"),
         "CommandNotSupported" => (115, "CommandNotSupported"),
         "DocumentValidationFailure" => (121, "DocumentValidationFailure"),
+        "NoSuchTransaction" => (251, "NoSuchTransaction"),
         "DuplicateKey" => (11000, "DuplicateKey"),
         "NotPrimaryOrSecondary" => (13436, "NotPrimaryOrSecondary"),
         _ => (1, "InternalError"),

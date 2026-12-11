@@ -257,6 +257,71 @@ class TestCollectionFacade:
         assert coll.backend.rebuild_all_indexes() == 1
         client.close()
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ({"n": 1}, {"n": Decimal128("1.00")}),
+            ({"nested": [{"n": 1.5}]}, {"nested": [{"n": Decimal128("1.50")}]}),
+            ([{"n": 0.0}], [{"n": Decimal128("-0")}]),
+        ],
+    )
+    @pytest.mark.parametrize("build", [False, True])
+    def test_unique_index_nested_numeric_equivalence(self, tmp_path, values, build):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        if not build:
+            coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "first", "key": values[0]})
+        if build:
+            coll.insert_one({"_id": "second", "key": values[1]})
+            with pytest.raises(DuplicateKeyError):
+                coll.create_index("key", unique=True)
+        else:
+            with pytest.raises(DuplicateKeyError):
+                coll.insert_one({"_id": "second", "key": values[1]})
+        client.close()
+
+    def test_compound_nested_numeric_unique_updates_and_rebuild(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index([("owner", 1), ("key", 1)], unique=True)
+        coll.insert_one({"_id": "a", "owner": "alice", "key": {"n": [1, 0.1]}})
+        coll.insert_one({"_id": "b", "owner": "bob", "key": {"n": [Decimal128("1"), 0.1]}})
+        coll.insert_one({"_id": "c", "owner": "alice", "key": {"n": [1, Decimal128("0.1")]}})
+        with pytest.raises(DuplicateKeyError):
+            coll.update_one({"_id": "b"}, {"$set": {"owner": "alice"}})
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update(
+                {"_id": "d"},
+                {"$set": {"owner": "alice", "key": {"n": [1.0, 0.1]}}},
+                upsert=True,
+            )
+        assert coll.find_one({"_id": "b"})["owner"] == "bob"
+        assert coll.find_one({"_id": "d"}) is None
+        assert coll.backend.rebuild_all_indexes() == 1
+        with pytest.raises(DuplicateKeyError):
+            coll.insert_one({"owner": "alice", "key": {"n": [Decimal128("1.00"), 0.1]}})
+        client.close()
+
+    @pytest.mark.parametrize("build", [False, True])
+    def test_nested_numeric_and_string_collation_unique_index(self, tmp_path, build):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        options = {"unique": True, "collation": {"locale": "en", "strength": 2}}
+        if not build:
+            coll.create_index("key", **options)
+        coll.insert_one({"_id": "a", "key": {"text": "Example", "n": [1]}})
+        if build:
+            coll.insert_one({"_id": "b", "key": {"text": "example", "n": [Decimal128("1")]}})
+            with pytest.raises(DuplicateKeyError):
+                coll.create_index("key", **options)
+        else:
+            with pytest.raises(DuplicateKeyError):
+                coll.insert_one({"_id": "b", "key": {"text": "example", "n": [Decimal128("1")]}})
+            coll.insert_one({"_id": "c", "key": {"n": [1], "text": "Example"}})
+            assert coll.backend.rebuild_all_indexes() == 1
+        client.close()
+
     def test_compound_decimal_unique_index_update_and_upsert(self, tmp_path):
         client = MongoClient(f"local://{tmp_path}/redb")
         coll = client["app"]["items"]
