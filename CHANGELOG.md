@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.0.2] — 2026-12-11
+
 ### Fixed
 
 - Unique-index checks no longer mistake a longer encoded key for a duplicate
