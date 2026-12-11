@@ -7,6 +7,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.0.4] — 2026-12-11
+
+### Fixed
+
+- Closing a local client releases the redb file lock even when database,
+  collection, or streaming-iterator handles are still referenced. Those
+  handles are invalidated; active iterators raise `RuntimeError("client closed")`.
+
 ## [2.0.3] — 2026-12-11
 
 ### Fixed

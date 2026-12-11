@@ -197,6 +197,7 @@ class RedbClient:
         """Close all collections and the redb connection."""
         for db in self._dbs.values():
             db.close()
+        self._dbs.clear()
         self._rust_client.close()
 
     def __enter__(self) -> RedbClient:
@@ -264,8 +265,10 @@ class RedbDB:
         return sorted(merged)
 
     def close(self) -> None:
-        """Close all owned collections (no-op for redb)."""
-        pass
+        """Stop collection-owned workers and break cached collection references."""
+        for collection in self._collections.values():
+            collection.close()
+        self._collections.clear()
 
 
 class RedbCollection:
@@ -683,8 +686,8 @@ class RedbCollection:
         pass
 
     def close(self) -> None:
-        """Close the collection (no-op for redb)."""
-        pass
+        """Stop collection-owned background workers."""
+        self._ttl_reaper.stop()
 
 
 __all__ = ["RedbClient", "RedbCollection", "RedbDB"]

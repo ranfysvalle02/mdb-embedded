@@ -86,6 +86,60 @@ def test_redb_oplog_reader_oldest_key_after_restart(tmp_path) -> None:
         client.close()
 
 
+def test_redb_close_releases_file_lock_with_live_handles(tmp_path) -> None:
+    path = os.path.join(tmp_path, "same-process")
+    client = RedbClient(path)
+    coll = client.get_db("mydb").collection("items")
+    coll.insert_one({"_id": "item"})
+
+    client.close()
+    client.close()
+    with pytest.raises(RuntimeError, match="client closed"):
+        coll.find_one({"_id": "item"})
+    reopened = RedbClient(path)
+    try:
+        assert reopened.get_db("mydb").collection("items").find_one({"_id": "item"}) == {
+            "_id": "item"
+        }
+    finally:
+        reopened.close()
+
+
+def test_mongo_client_close_allows_same_process_reopen(tmp_path) -> None:
+    path = os.path.join(tmp_path, "facade")
+    uri = f"local://{path}"
+    client = MongoClient(uri)
+    coll = client["mydb"]["items"]
+    coll.insert_one({"_id": "item"})
+
+    client.close()
+    with pytest.raises(RuntimeError, match="client closed"):
+        coll.find_one({"_id": "item"})
+    reopened = MongoClient(uri)
+    try:
+        assert reopened["mydb"]["items"].find_one({"_id": "item"}) == {"_id": "item"}
+    finally:
+        reopened.close()
+
+
+def test_redb_close_releases_file_lock_with_live_streaming_iterator(tmp_path) -> None:
+    path = os.path.join(tmp_path, "same-process-iterator")
+    client = RedbClient(path)
+    coll = client.get_db("mydb").collection("items")
+    coll.insert_many([{"_id": str(i)} for i in range(3)])
+    iterator = coll.find_streaming({})
+    assert next(iterator) == {"_id": "0"}
+
+    client.close()
+    with pytest.raises(RuntimeError, match="client closed"):
+        next(iterator)
+    reopened = RedbClient(path)
+    try:
+        assert reopened.get_db("mydb").collection("items").count_documents({}) == 3
+    finally:
+        reopened.close()
+
+
 def test_tombstone_registry_redb() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         client = RedbClient(os.path.join(tmp, "db"))

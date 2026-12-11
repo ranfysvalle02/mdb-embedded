@@ -26,12 +26,23 @@ def db(client):
 
 
 class TestTransactionSession:
-    def test_close_aborts_active_transaction(self, client, db):
+    def test_close_aborts_active_transaction(self, client, db, tmp_path):
         coll = db.collection("close_abort")
         client.wire_txn_begin()
         coll.insert_one({"_id": "uncommitted"})
         client.close()
-        assert coll.find_one({"_id": "uncommitted"}) is None
+        with pytest.raises(RuntimeError, match="client closed"):
+            coll.find_one({"_id": "uncommitted"})
+        reopened = RedbLocalClient(str(tmp_path / "txndb"))
+        try:
+            assert (
+                reopened.get_db("txntest")
+                .collection("close_abort")
+                .find_one({"_id": "uncommitted"})
+                is None
+            )
+        finally:
+            reopened.close()
 
     def test_activate_deactivate(self, client):
         txn = TransactionSession(client)

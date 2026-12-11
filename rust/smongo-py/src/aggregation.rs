@@ -1237,7 +1237,7 @@ pub fn aggregate_pipeline<'py>(
 
     if let Some(handle) = db_handle {
         if let Ok(coll_ref) = handle.cast::<crate::redb_client::RedbLocalCollection>() {
-            let db = coll_ref.borrow().db_arc();
+            let db = coll_ref.borrow().db_arc()?;
             return run_engine_pipeline_with_db(py, docs, pipeline, &db);
         }
     }
