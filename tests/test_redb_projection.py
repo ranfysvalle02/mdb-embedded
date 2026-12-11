@@ -40,7 +40,6 @@ def test_redb_find_one_nested_subdocument_inclusion() -> None:
 
 
 def test_redb_find_one_dotted_path_leaf_inclusion() -> None:
-    """``$project`` stores dotted paths as a single top-level key (engine behavior)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         client = MongoClient(f"local://{os.path.join(tmpdir, 'db')}")
         try:
@@ -49,7 +48,7 @@ def test_redb_find_one_dotted_path_leaf_inclusion() -> None:
             doc = coll.find_one({"_id": "k2b"}, {"outer.inner": 1})
             assert doc is not None
             assert doc["_id"] == "k2b"
-            assert doc["outer.inner"] == 99
+            assert doc["outer"] == {"inner": 99}
         finally:
             client.close()
 
@@ -94,3 +93,38 @@ def test_redb_empty_projection_is_full_document() -> None:
             assert doc["z"] == 9
         finally:
             client.close()
+
+
+def test_redb_id_only_exclusion_projection() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        client = MongoClient(f"local://{os.path.join(tmpdir, 'db')}")
+        try:
+            coll = client["mydb"]["items"]
+            coll.insert_one({"_id": "k", "owner_id": "alice", "value": 42})
+            assert list(coll.find({"owner_id": "alice"}, {"_id": 0})) == [
+                {"owner_id": "alice", "value": 42}
+            ]
+        finally:
+            client.close()
+
+
+def test_nested_projections_and_id_exceptions(tmp_path) -> None:
+    client = MongoClient(f"local://{tmp_path / 'db'}")
+    try:
+        coll = client["db"]["items"]
+        coll.insert_one(
+            {"_id": "k", "outer": {"a": 1, "b": 2}, "items": [{"a": 3, "b": 4}], "x": 5}
+        )
+        assert coll.find_one({}, {"outer.a": 1, "items.a": 1, "_id": 0}) == {
+            "outer": {"a": 1},
+            "items": [{"a": 3}],
+        }
+        assert coll.find_one({}, {"outer.a": 0, "items.a": 0}) == {
+            "_id": "k",
+            "outer": {"b": 2},
+            "items": [{"b": 4}],
+            "x": 5,
+        }
+        assert coll.find_one({}, {"_id": 1}) == {"_id": "k"}
+    finally:
+        client.close()

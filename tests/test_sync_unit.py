@@ -108,6 +108,10 @@ class _FakeSyncRust:
     ) -> None:
         self.sync_kv_put(ck_uri, ck_key, ck_val)
 
+    def sync_complete_push(self, uri, checkpoint_key, inflight_key, value):
+        self.sync_kv_put(uri, checkpoint_key, value)
+        self.sync_kv_remove(uri, inflight_key)
+
     def table(self, uri: str) -> dict[str, str]:
         """Test helper: mutable backing dict for a logical KV table."""
         return self._tables.setdefault(uri, {})
@@ -135,6 +139,7 @@ def _make_manager(**overrides):
     mgr._local_update_specs = {}
     mgr._lock = threading.Lock()
     mgr._ck_lock = threading.Lock()
+    mgr._push_lock = threading.Lock()
     mgr._pushed_count = 0
     mgr._pulled_count = 0
     mgr._conflict_count = 0
@@ -194,6 +199,13 @@ def test_register_collection():
     mgr = _make_manager()
     mgr.register_collection("db", "users", "LOCAL")
     assert mgr._tracked["db.users"] == ("LOCAL", "REMOTE", None)
+
+
+def test_register_collection_rejects_ambiguous_namespace():
+    mgr = _make_manager()
+    mgr.register_collection("db", "users", "LOCAL")
+    with pytest.raises(ValueError, match="database name"):
+        mgr.register_collection("db.users", "items", "OTHER")
 
 
 def test_upsert_remote_doc_insert_path():
@@ -418,6 +430,7 @@ def test_resolve_variables_preserves_non_vars():
 def test_sync_rules_applied_push():
     """Global sync_rules filter blocks non-matching docs during push."""
     mgr = _make_manager(sync_rules={"device_id": "sensor-1"}, node_id="sensor-1")
+    mgr._push_index_defs = lambda *args: None
 
     pushed_ops: list = []
 
@@ -523,6 +536,7 @@ def test_sync_rules_applied_pull():
 def test_push_filter_update_resolves_full_doc():
     """Update ops evaluate the sync filter against the full document, not the update spec."""
     mgr = _make_manager(sync_rules={"status": "active"}, node_id="local")
+    mgr._push_index_defs = lambda *args: None
 
     pushed_ops: list = []
 
@@ -566,6 +580,7 @@ def test_push_filter_update_resolves_full_doc():
 def test_push_filter_update_blocks_non_matching_doc():
     """Update op blocked when the full document doesn't match sync rules."""
     mgr = _make_manager(sync_rules={"status": "active"}, node_id="local")
+    mgr._push_index_defs = lambda *args: None
 
     pushed_ops: list = []
 
@@ -906,6 +921,7 @@ def test_resumable_initial_snapshot_resumes():
 def test_concurrent_namespace_push():
     """Multiple namespaces push concurrently via ThreadPoolExecutor."""
     mgr = _make_manager()
+    mgr._push_index_defs = lambda *args: None
     mgr._config["push_concurrency"] = 3
     mgr._config["oplog_auto_compact"] = False
     mgr._active_sync_filter = None
@@ -1024,11 +1040,15 @@ def test_status_includes_extended_fields():
     assert s["throughput_ops_sec"] == 3.2  # (5+3) / 2.5
     assert "last_cycle_duration_sec" in s
     assert s["last_cycle_duration_sec"] == 2.5
+    assert s["overflow_strategy"] == "error"
+    assert s["schema_rejection_strategy"] == "quarantine"
+    assert s["oplog_auto_compact"] is True
 
 
 def test_push_populates_ns_stats():
     """_push() populates per-namespace stats after pushing ops."""
     mgr = _make_manager()
+    mgr._push_index_defs = lambda *args: None
     mgr._config["oplog_auto_compact"] = False
     mgr._active_sync_filter = None
 
@@ -1243,8 +1263,8 @@ def test_dlq_entry_to_pymongo_op():
 # ==================================================================
 
 
-def test_push_index_defs_drops_remote_extras():
-    """_push_index_defs drops remote indexes that no longer exist locally."""
+def test_push_index_defs_preserves_remote_extras():
+    """Remote-only indexes are not evidence of a local drop."""
     mgr = _make_manager()
     dropped: list[str] = []
 
@@ -1267,12 +1287,29 @@ def test_push_index_defs_drops_remote_extras():
             dropped.append(name)
 
     mgr._push_index_defs("db.users", Local(), Remote())
-    assert "idx_stale" in dropped
-    assert "_id_" not in dropped
+    assert dropped == []
 
 
-def test_pull_index_defs_drops_local_extras():
-    """_pull_index_defs drops local indexes absent from the remote."""
+def test_push_index_failure_is_reported():
+    mgr = _make_manager()
+
+    class Local:
+        def list_indexes(self):
+            return [{"name": "local", "keys": {"a": 1}}]
+
+    class Remote:
+        def list_indexes(self):
+            return []
+
+        def create_index(self, keys, **kwargs):
+            raise PyMongoError("index creation denied")
+
+    with pytest.raises(PyMongoError, match="index creation denied"):
+        mgr._push_index_defs("db.users", Local(), Remote())
+
+
+def test_pull_index_defs_preserves_local_extras():
+    """Local-only indexes are not evidence of a remote drop."""
     mgr = _make_manager()
     dropped: list[str] = []
 
@@ -1295,8 +1332,7 @@ def test_pull_index_defs_drops_local_extras():
             return [{"name": "_id_"}, {"name": "idx_a", "key": {"a": 1}}]
 
     mgr._pull_index_defs("db.users", Local(), Remote())
-    assert "idx_stale" in dropped
-    assert "_id_" not in dropped
+    assert dropped == []
 
 
 # ==================================================================
@@ -1666,7 +1702,7 @@ def test_detect_remote_deletes_removes_missing():
 def test_detect_remote_deletes_skips_tombstoned():
     """_detect_remote_deletes skips IDs that are locally tombstoned."""
     mgr = _make_manager()
-    mgr._tombstones.mark_deleted("2")
+    mgr._tombstones.mark_deleted("2", namespace="db.users")
     deleted: list[dict] = []
 
     class Local:
@@ -1727,7 +1763,7 @@ def test_detect_remote_deletes_handles_remote_error():
 def test_upsert_remote_doc_skips_tombstoned():
     """_upsert_remote_doc returns early if the doc_id is tombstoned."""
     mgr = _make_manager()
-    mgr._tombstones.mark_deleted("1")
+    mgr._tombstones.mark_deleted("1", namespace="db.users")
 
     class Local:
         def __init__(self):
@@ -1744,6 +1780,8 @@ def test_upsert_remote_doc_skips_tombstoned():
     mgr._resolve = _lww
     mgr._upsert_remote_doc("db.users", local, {"_id": "1", "x": 1})
     assert local.inserted is None
+    mgr._upsert_remote_doc("preview.users", local, {"_id": "1", "x": 1})
+    assert local.inserted["_id"] == "1"
 
 
 def test_tombstone_expiry_runs_in_sync_cycle():
@@ -1830,7 +1868,7 @@ def test_change_stream_delete_marks_tombstone():
             return None
 
     mgr._pull_via_change_stream("db.users", Local(), Remote())
-    assert mgr._tombstones.is_tombstoned("deleted_doc")
+    assert mgr._tombstones.is_tombstoned("deleted_doc", namespace="db.users")
 
 
 # ==================================================================
@@ -2179,8 +2217,8 @@ class TestSchemaRejection:
         mgr._schema_rejection_count = 0
         return mgr
 
-    def test_schema_rejection_rollback_overwrites_local(self):
-        """Code 121 error triggers rollback: local doc replaced with server version."""
+    def test_schema_rejection_blocks_without_overwriting_local(self):
+        """A rejected write requires explicit resolution and preserves local data."""
         mgr = self._make_push_manager("rollback")
 
         local_store = {"d1": {"_id": "d1", "x": "invalid-local"}}
@@ -2243,8 +2281,9 @@ class TestSchemaRejection:
         mgr._get_checkpoint = lambda k: None
         mgr._set_checkpoint = lambda k, v: None
 
-        mgr._push()
-        assert local_store["d1"]["x"] == "valid-server"
+        with pytest.raises(RuntimeError, match="requires review"):
+            mgr._push()
+        assert local_store["d1"]["x"] == "invalid-local"
         assert mgr._schema_rejection_count == 1
 
     def test_schema_rejection_quarantine_preserves_local(self):
@@ -2298,12 +2337,13 @@ class TestSchemaRejection:
         mgr._get_checkpoint = lambda k: None
         mgr._set_checkpoint = lambda k, v: None
 
-        mgr._push()
+        with pytest.raises(RuntimeError, match="requires review"):
+            mgr._push()
         assert local_store["d1"]["x"] == "invalid-local"
         assert mgr._schema_rejection_count == 1
 
-    def test_schema_rejection_insert_deletes_local(self):
-        """If server has no copy of the rejected doc, rollback deletes locally."""
+    def test_schema_rejection_insert_preserves_local(self):
+        """A rejected insert is not silently removed locally."""
         mgr = self._make_push_manager("rollback")
 
         local_store = {"d1": {"_id": "d1", "x": "orphan"}}
@@ -2359,8 +2399,9 @@ class TestSchemaRejection:
         mgr._get_checkpoint = lambda k: None
         mgr._set_checkpoint = lambda k, v: None
 
-        mgr._push()
-        assert "d1" not in local_store
+        with pytest.raises(RuntimeError, match="requires review"):
+            mgr._push()
+        assert "d1" in local_store
 
 
 # ==================================================================
@@ -2369,6 +2410,104 @@ class TestSchemaRejection:
 
 
 class TestOplogOverflow:
+    def test_default_overflow_strategy_does_not_discard_local_data(self):
+        from smongo.sync import SyncOverflowError
+
+        mgr = _make_manager()
+        mgr._config.pop("overflow_strategy", None)
+        with pytest.raises(SyncOverflowError):
+            mgr._handle_oplog_overflow("db.items", object(), object())
+        assert SyncManager.DEFAULT_CONFIG["overflow_strategy"] == "error"
+
+    def test_invalid_overflow_strategy_does_not_resync(self):
+        mgr = _make_manager()
+        mgr._config["overflow_strategy"] = "server_win"
+        with pytest.raises(ValueError, match="overflow_strategy"):
+            mgr._handle_oplog_overflow("db.items", object(), object())
+
+    def test_interrupted_push_is_blocked_across_restart(self, tmp_path):
+        import subprocess
+        import sys
+
+        from smongo import MongoClient
+
+        uri = f"local://{tmp_path / 'store'}"
+        script = """
+import sys
+from pymongo.errors import AutoReconnect
+from smongo import MongoClient, SyncManager
+client = MongoClient(sys.argv[1])
+local = client["db"]["items"].backend
+for doc_id in ("a", "b", "c"):
+    local.insert_one({"_id": doc_id})
+manager = SyncManager(client, "mongodb://127.0.0.1:1", {"oplog_auto_compact": True})
+class Remote:
+    count = 0
+    def bulk_write(self, ops, ordered=False):
+        self.count += 1
+        if self.count == 2:
+            raise AutoReconnect("unknown remote outcome")
+remote = Remote()
+try:
+    manager._push_namespace("db.items", local, remote, None, 100)
+except RuntimeError as exc:
+    assert "requires review" in str(exc)
+else:
+    raise AssertionError("failed push did not stop")
+assert remote.count == 2
+assert manager._dlq_count() == 1
+"""
+        subprocess.run([sys.executable, "-c", script, uri], check=True)
+        remote_calls = ["a", "b"]
+
+        class Remote:
+            def bulk_write(self, ops, ordered=False):
+                remote_calls.append(ops[0]._doc["_id"])
+
+            def list_indexes(self):
+                return []
+
+        remote = Remote()
+        client = MongoClient(uri)
+        local = client["db"]["items"].backend
+        mgr = SyncManager(client, "mongodb://127.0.0.1:1", {"oplog_auto_compact": True})
+        try:
+            assert mgr._dlq_count() == 1
+            checkpoint = mgr._get_checkpoint("push:db.items")
+            inflight = mgr._get_checkpoint("push_inflight:db.items")
+            assert checkpoint and inflight and checkpoint < inflight
+            with pytest.raises(RuntimeError, match="uncertain remote outcome"):
+                mgr._push_namespace("db.items", local, remote, None, 100)
+            assert remote_calls == ["a", "b"]
+            mgr.resolve_push_inflight("db", "items", outcome="not_applied")
+            assert mgr._dlq_count() == 0
+            mgr._push_namespace("db.items", local, remote, None, 100)
+            assert remote_calls == ["a", "b", "b", "c"]
+            assert mgr._get_checkpoint("push_inflight:db.items") is None
+        finally:
+            mgr._remote.close()
+            client.close()
+
+    @pytest.mark.parametrize("keep", [0, 1])
+    def test_real_reader_detects_compacted_checkpoint(self, tmp_path, keep):
+        from smongo.client import MongoClient
+        from smongo.sync import SyncOverflowError
+
+        client = MongoClient(f"local://{tmp_path / 'data'}")
+        try:
+            local = client["db"]["items"].backend
+            local.insert_one({"_id": "first"})
+            checkpoint = local.get_oplog_reader().oldest_key()
+            local.insert_one({"_id": "second"})
+            local.compact_oplog(keep)
+            mgr = _make_manager()
+            mgr._config["overflow_strategy"] = "error"
+            mgr._get_checkpoint = lambda k: checkpoint if k.startswith("push:") else None
+            with pytest.raises(SyncOverflowError):
+                mgr._push_namespace("db.items", local, object(), None, 100)
+        finally:
+            client.close()
+
     def test_overflow_detection_triggers_resync(self):
         """When checkpoint < oldest_key, overflow is detected and resync called."""
         mgr = _make_manager()
@@ -2410,7 +2549,9 @@ class TestOplogOverflow:
         local = FakeLocal()
         remote = FakeRemote()
         mgr._tracked = {"db.users": (local, remote, None)}
-        mgr._get_checkpoint = lambda k: "00000000000000010000-uuid"
+        mgr._get_checkpoint = (
+            lambda k: "00000000000000010000-uuid" if k.startswith("push:") else None
+        )
         mgr._set_checkpoint = lambda k, v: None
 
         mgr._push_namespace("db.users", local, remote, None, 100)
@@ -2437,7 +2578,9 @@ class TestOplogOverflow:
                 truncate_before=lambda k: 0, oplog_uri="table:oplog", node_id=None
             )
 
-        mgr._get_checkpoint = lambda k: "00000000000000010000-uuid"
+        mgr._get_checkpoint = (
+            lambda k: "00000000000000010000-uuid" if k.startswith("push:") else None
+        )
 
         with pytest.raises(SyncOverflowError):
             mgr._push_namespace("db.users", FakeLocal(), object(), None, 100)
@@ -2477,6 +2620,17 @@ class TestOplogOverflow:
         assert local_store["d1"]["x"] == "fresh"
         assert "d2" in local_store
         assert "push:db.users" in checkpoints_removed
+
+    def test_force_full_resync_stops_if_checkpoint_removal_fails(self):
+        mgr = _make_manager()
+        local = types.SimpleNamespace(find=lambda *_args, **_kwargs: pytest.fail("data cleared"))
+
+        def fail_remove(_uri, _key):
+            raise RuntimeError("storage failure")
+
+        mgr._rust.sync_kv_remove = fail_remove
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            mgr._force_full_resync("db.users", local, object(), winner="server")
 
     def test_no_overflow_when_checkpoint_none(self):
         """Fresh namespace (no checkpoint) should not trigger overflow."""
@@ -2726,11 +2880,9 @@ class TestDlqCountCorruption:
 
 
 class TestOldestKeyNarrowing:
-    """Unexpected oldest_key() errors should be logged, not silently swallowed."""
+    """Reader failures must not allow a push to bypass overflow detection."""
 
-    def test_unexpected_error_is_logged(self, caplog):
-        import logging
-
+    def test_unexpected_error_stops_push(self):
         mgr = _make_manager()
 
         call_count = [0]
@@ -2748,17 +2900,12 @@ class TestOldestKeyNarrowing:
         )
         remote_coll = types.SimpleNamespace()
         mgr._set_checkpoint("push:db.coll", "old_checkpoint")
-        with caplog.at_level(logging.WARNING, logger="smongo.sync"):
+        with pytest.raises(ValueError, match="something unexpected"):
             mgr._push_namespace("db.coll", local_coll, remote_coll, None, 10)
 
-        assert any(
-            "Unexpected error" in r.message for r in caplog.records
-        ), "Should log a warning about unexpected oldest_key error"
-        assert call_count[0] > 0, "Should still proceed with read_from after warning"
+        assert call_count[0] == 0
 
-    def test_expected_errors_stay_silent(self, caplog):
-        import logging
-
+    def test_reader_error_stops_push(self):
         mgr = _make_manager()
 
         class EmptyReader:
@@ -2773,11 +2920,8 @@ class TestOldestKeyNarrowing:
         )
         remote_coll = types.SimpleNamespace()
         mgr._set_checkpoint("push:db.coll", "old_checkpoint")
-        with caplog.at_level(logging.WARNING, logger="smongo.sync"):
+        with pytest.raises(KeyError, match="no keys"):
             mgr._push_namespace("db.coll", local_coll, remote_coll, None, 10)
-
-        unexpected_warnings = [r for r in caplog.records if "Unexpected error" in r.message]
-        assert len(unexpected_warnings) == 0, "KeyError should be silently handled"
 
 
 # ==================================================================

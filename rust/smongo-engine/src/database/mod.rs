@@ -29,6 +29,26 @@ use crate::storage::{DefaultSession, StorageBackend, StorageError, StorageSessio
 
 pub type DatabaseResult<T> = Result<T, DatabaseError>;
 
+fn encode_name(name: &str) -> String {
+    name.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_name(name: &str) -> Option<String> {
+    if name.len() % 2 != 0 || !name.is_ascii() {
+        return None;
+    }
+    let bytes = (0..name.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&name[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+pub fn namespaced_oplog_table(db: &str, collection: &str) -> String {
+    format!("__oplog2_{}_{}", encode_name(db), encode_name(collection))
+}
+
 #[derive(Debug)]
 pub enum DatabaseError {
     StorageError(StorageError),
@@ -86,12 +106,35 @@ pub struct Database<B: StorageBackend = crate::storage::DefaultBackend> {
     name: String,
     path: String,
     table_prefix: Option<String>,
+    encode_collections: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Database<RedbBackend> {
     /// Open or create a database backed by redb at the given path.
     pub fn open<P: AsRef<Path>>(path: P) -> DatabaseResult<Self> {
+        let db = Self::open_inner(path)?;
+        if db
+            .backend
+            .list_tables()?
+            .iter()
+            .any(|name| name == "__smongo_namespaces_v2")
+        {
+            return Err(DatabaseError::Other(
+                "namespace-aware store cannot be opened through the unscoped database API".into(),
+            ));
+        }
+        Ok(db)
+    }
+
+    /// Open a namespace-aware store, rejecting legacy stores with ambiguous ownership.
+    pub fn open_namespaced<P: AsRef<Path>>(path: P) -> DatabaseResult<Self> {
+        let db = Self::open_inner(path)?;
+        db.initialize_namespaced_storage()?;
+        Ok(db)
+    }
+
+    fn open_inner<P: AsRef<Path>>(path: P) -> DatabaseResult<Self> {
         let path_str = path
             .as_ref()
             .to_str()
@@ -118,7 +161,33 @@ impl Database<RedbBackend> {
             name,
             path: path_str.to_string(),
             table_prefix: None,
+            encode_collections: false,
         })
+    }
+
+    /// Require the namespace-aware format; legacy stores cannot be assigned safely.
+    fn initialize_namespaced_storage(&self) -> DatabaseResult<()> {
+        const MARKER: &str = "__smongo_namespaces_v2";
+        let tables = self.backend.list_tables()?;
+        if !tables.iter().any(|name| name == MARKER) {
+            if !tables.is_empty() {
+                return Err(DatabaseError::Other(
+                    "legacy store has ambiguous database ownership; export and migrate it explicitly before opening".into(),
+                ));
+            }
+            self.backend.open_session()?.create_table(MARKER)?;
+        }
+        Ok(())
+    }
+
+    pub fn scoped(&self, name: &str) -> Self {
+        Database {
+            backend: self.backend.clone(),
+            name: name.to_string(),
+            path: self.path.clone(),
+            table_prefix: Some(format!("ns_{}_", encode_name(name))),
+            encode_collections: true,
+        }
     }
 }
 
@@ -130,7 +199,31 @@ impl<B: StorageBackend> Database<B> {
             name: name.to_string(),
             path: String::new(),
             table_prefix: table_prefix.map(String::from),
+            encode_collections: false,
         }
+    }
+
+    pub fn physical_collection_name(&self, name: &str) -> String {
+        let name = if self.encode_collections {
+            encode_name(name)
+        } else {
+            name.to_string()
+        };
+        format!("{}{name}", self.table_prefix.as_deref().unwrap_or(""))
+    }
+
+    pub fn list_scoped_database_names(&self) -> DatabaseResult<Vec<String>> {
+        let mut databases = std::collections::BTreeSet::new();
+        for table in self.backend.list_tables()? {
+            if let Some((db, coll)) = table.strip_prefix("ns_").and_then(|s| s.split_once('_')) {
+                if decode_name(coll).is_some() {
+                    if let Some(name) = decode_name(db) {
+                        databases.insert(name);
+                    }
+                }
+            }
+        }
+        Ok(databases.into_iter().collect())
     }
 
     pub fn name(&self) -> &str {
@@ -149,12 +242,8 @@ impl<B: StorageBackend> Database<B> {
     /// Get or create a collection.
     pub fn collection(&self, name: &str) -> DatabaseResult<Collection<B::Session>> {
         let session = self.backend.open_session()?;
-        if let Some(ref prefix) = self.table_prefix {
-            let table_uri = format!("{}{}", prefix, name);
-            Ok(Collection::with_table_uri(session, name, &table_uri)?)
-        } else {
-            Ok(Collection::new(session, name)?)
-        }
+        let table_uri = self.physical_collection_name(name);
+        Ok(Collection::with_table_uri(session, name, &table_uri)?)
     }
 
     /// Same as [`collection`](Self::collection) but enables BSON oplog on `__oplog_{logical_db}_{name}`.
@@ -166,14 +255,10 @@ impl<B: StorageBackend> Database<B> {
         node_id: Option<String>,
     ) -> DatabaseResult<Collection<B::Session>> {
         let session = self.backend.open_session()?;
-        let col = if let Some(ref prefix) = self.table_prefix {
-            let table_uri = format!("{}{}", prefix, coll_name);
-            Collection::with_table_uri(session, coll_name, &table_uri)?
-        } else {
-            Collection::new(session, coll_name)?
-        };
+        let table_uri = self.physical_collection_name(coll_name);
+        let col = Collection::with_table_uri(session, coll_name, &table_uri)?;
         let ns = format!("{logical_db}.{coll_name}");
-        let oplog_table = format!("__oplog_{logical_db}_{coll_name}");
+        let oplog_table = namespaced_oplog_table(logical_db, coll_name);
         let settings = crate::oplog::CollectionOplogSettings {
             oplog_table,
             namespace: ns,
@@ -220,7 +305,13 @@ impl<B: StorageBackend> Database<B> {
             }
             if let Some(ref prefix) = self.table_prefix {
                 if let Some(stripped) = name.strip_prefix(prefix.as_str()) {
-                    collections.push(stripped.to_string());
+                    if self.encode_collections {
+                        if let Some(decoded) = decode_name(stripped) {
+                            collections.push(decoded);
+                        }
+                    } else {
+                        collections.push(stripped.to_string());
+                    }
                 }
             } else {
                 collections.push(name);
@@ -235,11 +326,7 @@ impl<B: StorageBackend> Database<B> {
     /// collection (secondary indexes `{{table}}.idx_*` and `{{table}}.indexes_metadata`).
     /// Oplog tables (`__oplog_*`) are not included; drop those separately if needed.
     pub fn drop_collection(&self, name: &str) -> DatabaseResult<()> {
-        let table_name = if let Some(ref prefix) = self.table_prefix {
-            format!("{}{}", prefix, name)
-        } else {
-            name.to_string()
-        };
+        let table_name = self.physical_collection_name(name);
 
         let all_tables = self.backend.list_tables()?;
         if !all_tables.iter().any(|t| t == &table_name) {
@@ -275,9 +362,8 @@ impl<B: StorageBackend> Database<B> {
     /// On redb this executes inside a single write transaction -- a crash at any
     /// point either completes the full rename or leaves the original intact.
     pub fn rename_collection(&self, from: &str, to: &str) -> DatabaseResult<()> {
-        let prefix = self.table_prefix.as_deref().unwrap_or("");
-        let src_table = format!("{prefix}{from}");
-        let dst_table = format!("{prefix}{to}");
+        let src_table = self.physical_collection_name(from);
+        let dst_table = self.physical_collection_name(to);
 
         let all_tables = self.backend.list_tables()?;
         if !all_tables.iter().any(|t| t == &src_table) {
@@ -429,7 +515,7 @@ impl Database<RedbBackend> {
         let s = self.backend.open_session()?;
         let mut c = s.open_cursor(table)?;
         c.set_key_str(key);
-        let _ = c.remove();
+        c.remove()?;
         Ok(())
     }
 
@@ -483,6 +569,28 @@ impl Database<RedbBackend> {
         s.commit_transaction()?;
         Ok(())
     }
+
+    /// Commit a completed push and clear its in-flight marker in one transaction.
+    pub fn redb_complete_push(
+        &self,
+        checkpoint_table: &str,
+        checkpoint_key: &str,
+        inflight_key: &str,
+        value: &str,
+    ) -> DatabaseResult<()> {
+        let session = self.backend.open_session()?;
+        session.create_table(checkpoint_table)?;
+        session.begin_transaction()?;
+        let mut checkpoint = session.open_cursor(checkpoint_table)?;
+        checkpoint.set_key_str(checkpoint_key);
+        checkpoint.set_value_str(value);
+        checkpoint.insert()?;
+        let mut inflight = session.open_cursor(checkpoint_table)?;
+        inflight.set_key_str(inflight_key);
+        inflight.remove()?;
+        session.commit_transaction()?;
+        Ok(())
+    }
 }
 
 /// Database statistics
@@ -503,6 +611,50 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let db = Database::open(temp_dir.path().join("testdb")).unwrap();
         (temp_dir, db)
+    }
+
+    #[test]
+    fn legacy_store_is_rejected_without_modification() {
+        let (_temp_dir, db) = setup_database();
+        db.collection("items")
+            .unwrap()
+            .insert_one(doc! { "_id": "legacy" })
+            .unwrap();
+        assert!(db.initialize_namespaced_storage().is_err());
+        assert!(db
+            .collection("items")
+            .unwrap()
+            .find_one(doc! {})
+            .unwrap()
+            .is_some());
+        assert!(!db
+            .backend
+            .list_tables()
+            .unwrap()
+            .contains(&"__smongo_namespaces_v2".into()));
+    }
+
+    #[test]
+    fn unscoped_api_rejects_namespaced_store() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("store");
+        {
+            let db = Database::open_namespaced(&path).unwrap();
+            db.scoped("primary")
+                .collection("items")
+                .unwrap()
+                .insert_one(doc! { "_id": "safe" })
+                .unwrap();
+        }
+        assert!(Database::open(&path).is_err());
+        let db = Database::open_namespaced(&path).unwrap();
+        assert!(db
+            .scoped("primary")
+            .collection("items")
+            .unwrap()
+            .find_one(doc! { "_id": "safe" })
+            .unwrap()
+            .is_some());
     }
 
     #[test]

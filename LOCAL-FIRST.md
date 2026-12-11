@@ -80,8 +80,8 @@ smongo inverts this. Your data lives **with you** -- on disk, in the embedded **
 1. Your `insert_one` / `update_one` / `delete_one` hits the local Rust engine.
 2. The engine wraps the mutation in a transaction: data table + index tables + oplog entry, atomically.
 3. The write returns. You're done. Sub-100μs for a single insert.
-4. In the background, the `SyncManager` thread wakes up (default: every 5 seconds), tails the oplog from its last checkpoint, batches mutations into pymongo `bulk_write` operations, and pushes them to Atlas.
-5. The oplog checkpoint advances. Successfully pushed entries are compacted.
+4. In the background, the `SyncManager` thread wakes up (default: every 5 seconds), tails the oplog from its last checkpoint, and pushes operations in order.
+5. Each confirmed operation advances the oplog checkpoint. Successfully pushed entries can be compacted.
 
 ### What happens when you read
 
@@ -92,7 +92,7 @@ smongo inverts this. Your data lives **with you** -- on disk, in the embedded **
 
 ### What happens when you go offline
 
-Nothing changes. Writes keep landing in **redb**. The oplog keeps accumulating. The sync thread notices connectivity is gone, backs off exponentially (up to 5 minutes between retries), and waits. When the network returns, it picks up from its last checkpoint and pushes everything that was missed. Zero data loss. Zero manual intervention.
+Writes can continue landing in **redb** while offline. The sync thread backs off on errors. If a remote write's outcome is uncertain, push stops and requires an operator to verify the remote state before resuming; see [SYNC-NOTES.md](SYNC-NOTES.md).
 
 ---
 
@@ -136,14 +136,14 @@ The `SyncManager` isn't a one-way replication pipe. It's a full bidirectional sy
 
 ### Push: Local to Atlas
 
-The push path tails the local oplog and batches mutations into pymongo bulk operations:
+The push path tails the local oplog and sends one operation at a time:
 
 - `insert` oplog entry → `InsertOne` with `_lastModified` timestamp
 - `update` oplog entry → `UpdateOne` with upsert and `_lastModified` in `$set`
 - `delete` oplog entry → `DeleteOne`
 - `index_create` / `index_drop` → direct remote index management via pymongo
 
-Operations are flushed in configurable batch sizes. Partial failures are logged, and unflushed entries remain in the oplog for retry. After a successful push, the oplog auto-compacts entries that have been safely delivered.
+An in-flight marker is persisted before each remote mutation. Confirmed writes advance the checkpoint; failed writes remain in the oplog and block subsequent writes until resolved. An uncertain outcome requires explicit operator resolution. See [SYNC-NOTES.md](SYNC-NOTES.md) for recovery and compaction details.
 
 ### Pull: Atlas to Local
 

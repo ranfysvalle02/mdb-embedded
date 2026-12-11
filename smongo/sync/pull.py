@@ -156,7 +156,7 @@ class _PullMixin:
 
         deleted_ids = set(local_ids) - remote_ids
         for doc_id in deleted_ids:
-            if self._tombstones.is_tombstoned(doc_id):
+            if self._tombstones.is_tombstoned(doc_id, namespace=ns):
                 continue
             try:
                 local_coll.delete({"_id": doc_id}, multi=False, _internal=True)
@@ -174,7 +174,7 @@ class _PullMixin:
         rdoc = _from_pymongo(rdoc)
         doc_id = rdoc["_id"]
 
-        if self._tombstones.is_tombstoned(doc_id):
+        if self._tombstones.is_tombstoned(doc_id, namespace=ns):
             return
 
         if self._config.get("validate_on_pull") and hasattr(local_coll, "_validator"):
@@ -277,12 +277,12 @@ class _PullMixin:
                     multi=False,
                     _internal=True,
                 )
-                self._vector_clocks[str(doc_id)] = merged_vc
+                self._vector_clocks[(ns, str(doc_id))] = merged_vc
         else:
             vc = VectorClock.from_dict(rdoc.get(self._VCLOCK_FIELD))
             vc.tick(self._node_id)
             rdoc[self._VCLOCK_FIELD] = vc.to_dict()
-            self._vector_clocks[str(doc_id)] = vc
+            self._vector_clocks[(ns, str(doc_id))] = vc
             local_coll.insert_one(rdoc, _internal=True)
 
     def _pull_via_change_stream(
@@ -393,7 +393,7 @@ class _PullMixin:
                         local_coll.delete(
                             {"_id": _from_pymongo(doc_id)}, multi=False, _internal=True
                         )
-                        self._tombstones.mark_deleted(doc_id)
+                        self._tombstones.mark_deleted(doc_id, namespace=ns)
 
                     token = change.get("_id")
                     if token is not None:
@@ -409,12 +409,15 @@ class _PullMixin:
             return False
 
     def _pull_index_defs(self, ns: str, local_coll: Any, remote_coll: Any) -> None:
-        """Ensure local indexes match remote index definitions (add missing, drop stale)."""
+        """Create missing local indexes without deleting local-only indexes."""
         try:
             remote_indexes: list[dict[str, Any]] = list(remote_coll.list_indexes())
         except PyMongoError as exc:
-            log.debug("Failed to list remote indexes for %s: %s", ns, exc)
-            return
+            if getattr(exc, "code", None) == 26:
+                remote_indexes = []
+            else:
+                log.warning("Failed to list remote indexes for %s: %s", ns, exc)
+                raise
 
         local_indexes = local_coll.list_indexes()
 
@@ -426,7 +429,6 @@ class _PullMixin:
         self._index_hash_cache[cache_key] = remote_hash
 
         local_names = {idx.get("name", "") for idx in local_indexes}
-        remote_names = {ridx.get("name", "") for ridx in remote_indexes}
 
         for ridx in remote_indexes:
             name = ridx.get("name", "")
@@ -443,15 +445,4 @@ class _PullMixin:
                     )
                 except (DuplicateKeyError, ValueError, KeyError, RuntimeError) as exc:
                     log.warning("Failed to create pulled index %s: %s", name, exc)
-                except Exception as exc:
-                    log.warning("Failed to create pulled index %s: %s", name, exc)
-
-        for lidx in local_indexes:
-            name = lidx.get("name", "")
-            if name == "_id_" or name in remote_names:
-                continue
-            try:
-                local_coll.drop_index(name)
-                log.info("Dropped local index %s on %s (removed on remote)", name, ns)
-            except Exception as exc:
-                log.warning("Failed to drop local index %s on %s: %s", name, ns, exc)
+                    raise

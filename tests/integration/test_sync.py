@@ -1,8 +1,12 @@
 """Integration tests for SyncManager against real MongoDB."""
 
+import socket
+import subprocess
+import sys
 import time
 
 import pytest
+from pymongo.errors import AutoReconnect
 
 from smongo import MongoClient as EmbeddedClient
 from smongo import SyncManager
@@ -43,6 +47,120 @@ def test_push_delete(sync_manager, embedded_client, remote_client, db_name):
     coll.delete_one({"_id": "u3"})
     sync_manager.sync_now()
     assert remote_client[db_name]["users"].find_one({"_id": "u3"}) is None
+
+
+def test_offline_write_survives_reconnect(embedded_client, remote_client, mongo_uri, db_name):
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        port = unavailable.getsockname()[1]
+        offline = SyncManager(
+            embedded_client,
+            f"mongodb://127.0.0.1:{port}/?serverSelectionTimeoutMS=200",
+            sync_config={"mode": "push_only"},
+        )
+        try:
+            coll = _wire(offline, embedded_client, db_name)
+            coll.insert_one({"_id": "offline", "value": 1})
+            with pytest.raises(RuntimeError, match="requires review"):
+                offline.sync_now()
+            assert coll.find_one({"_id": "offline"})["value"] == 1
+        finally:
+            offline.stop()
+
+    online = SyncManager(embedded_client, mongo_uri, sync_config={"mode": "push_only"})
+    try:
+        _wire(online, embedded_client, db_name)
+        with pytest.raises(RuntimeError, match="dead-letter"):
+            online.sync_now()
+        assert remote_client[db_name]["users"].find_one({"_id": "offline"}) is None
+        online.resolve_push_inflight(db_name, "users", outcome="not_applied")
+        online.sync_now()
+        assert remote_client[db_name]["users"].find_one({"_id": "offline"})["value"] == 1
+    finally:
+        online.stop()
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_push_unknown_outcome_requires_resolution(
+    embedded_client, remote_client, mongo_uri, db_name, applied
+):
+    mgr = SyncManager(
+        embedded_client, mongo_uri, sync_config={"mode": "push_only", "oplog_auto_compact": True}
+    )
+    coll = embedded_client[db_name]["users"]
+    coll.insert_one({"_id": "counter", "value": 0})
+    coll.update_one({"_id": "counter"}, {"$inc": {"value": 1}})
+    coll.update_one({"_id": "counter"}, {"$inc": {"value": 1}})
+    remote = remote_client[db_name]["users"]
+
+    class Disconnect:
+        calls = 0
+
+        def bulk_write(self, ops, ordered=False):
+            self.calls += 1
+            if self.calls == 2:
+                if applied:
+                    remote.bulk_write(ops, ordered=ordered)
+                raise AutoReconnect("simulated lost acknowledgement")
+            return remote.bulk_write(ops, ordered=ordered)
+
+        def list_indexes(self):
+            return remote.list_indexes()
+
+    remote_proxy = Disconnect()
+    local = coll.get_local_collection()
+    try:
+        with pytest.raises(RuntimeError, match="requires review"):
+            mgr._push_namespace(f"{db_name}.users", local, remote_proxy, None, 100)
+        assert remote.find_one({"_id": "counter"})["value"] == (1 if applied else 0)
+        assert mgr._dlq_count() == 1
+        with pytest.raises(RuntimeError, match="uncertain remote outcome"):
+            mgr._push_namespace(f"{db_name}.users", local, remote_proxy, None, 100)
+        mgr.resolve_push_inflight(db_name, "users", outcome="applied" if applied else "not_applied")
+        mgr._push_namespace(f"{db_name}.users", local, remote_proxy, None, 100)
+        assert remote.find_one({"_id": "counter"})["value"] == 2
+        assert mgr._dlq_count() == 0
+    finally:
+        mgr.stop()
+
+
+def test_push_crash_after_remote_write_requires_resolution(
+    tmp_path, remote_client, mongo_uri, db_name
+):
+    uri = f"local://{tmp_path / 'crash_store'}"
+    script = """
+import os
+import sys
+from pymongo import MongoClient as RemoteClient
+from smongo import MongoClient, SyncManager
+client = MongoClient(sys.argv[1])
+manager = SyncManager(client, sys.argv[2], {"mode": "push_only"})
+local = client[sys.argv[3]]["crash"].backend
+local.insert_one({"_id": "counter", "value": 0})
+local.update({"_id": "counter"}, {"$inc": {"value": 1}}, multi=False)
+remote = RemoteClient(sys.argv[2])[sys.argv[3]]["crash"]
+class CrashAfterWrite:
+    def bulk_write(self, ops, ordered=False):
+        remote.bulk_write(ops, ordered=ordered)
+        os._exit(29)
+manager._push_namespace(sys.argv[3] + ".crash", local, CrashAfterWrite(), None, 100)
+"""
+    proc = subprocess.run([sys.executable, "-c", script, uri, mongo_uri, db_name], check=False)
+    assert proc.returncode == 29
+    remote = remote_client[db_name]["crash"]
+    assert remote.find_one({"_id": "counter"})["value"] == 0
+    client = EmbeddedClient(uri)
+    mgr = SyncManager(client, mongo_uri, {"mode": "push_only"})
+    try:
+        local = client[db_name]["crash"].get_local_collection()
+        with pytest.raises(RuntimeError, match="uncertain remote outcome"):
+            mgr._push_namespace(f"{db_name}.crash", local, remote, None, 100)
+        mgr.resolve_push_inflight(db_name, "crash", outcome="applied")
+        mgr._push_namespace(f"{db_name}.crash", local, remote, None, 100)
+        assert remote.find_one({"_id": "counter"})["value"] == 1
+    finally:
+        mgr._remote.close()
+        client.close()
 
 
 def test_pull_insert(sync_manager, embedded_client, remote_client, db_name):
@@ -88,6 +206,45 @@ def test_index_create_push(sync_manager, embedded_client, remote_client, db_name
     sync_manager.sync_now()
     names = [i["name"] for i in remote_client[db_name]["users"].list_indexes()]
     assert "age_1" in names
+
+
+@pytest.mark.parametrize("mode", ["push_only", "bidirectional"])
+def test_sync_preserves_remote_only_indexes(
+    embedded_client, remote_client, mongo_uri, db_name, mode
+):
+    remote = remote_client[db_name]["users"]
+    remote.create_index("normal", name="app_normal")
+    remote.create_index("unique", name="app_unique", unique=True)
+    remote.create_index("expires", name="app_ttl", expireAfterSeconds=60)
+    before = remote.index_information()
+    mgr = SyncManager(
+        embedded_client,
+        mongo_uri,
+        sync_config={"mode": mode, "use_change_stream_pull": False},
+    )
+    try:
+        _wire(mgr, embedded_client, db_name)
+        mgr.sync_now()
+        assert remote.index_information() == before
+    finally:
+        mgr.stop()
+
+
+@pytest.mark.parametrize("mode", ["push_only", "bidirectional"])
+def test_sync_pushes_local_index_options(embedded_client, remote_client, mongo_uri, db_name, mode):
+    mgr = SyncManager(
+        embedded_client, mongo_uri, sync_config={"mode": mode, "use_change_stream_pull": False}
+    )
+    try:
+        coll = _wire(mgr, embedded_client, db_name)
+        coll.create_index("email", name="local_unique", unique=True)
+        coll.create_index("expires", name="local_ttl", expireAfterSeconds=0)
+        mgr.sync_now()
+        indexes = remote_client[db_name]["users"].index_information()
+        assert indexes["local_unique"]["unique"] is True
+        assert indexes["local_ttl"]["expireAfterSeconds"] == 0
+    finally:
+        mgr.stop()
 
 
 def test_index_pull(sync_manager, embedded_client, remote_client, db_name):
@@ -341,8 +498,10 @@ def test_clock_skew_lww_deterministic(embedded_client, remote_client, mongo_uri,
 # ── Edge Case: Schema Rejection Rollback ─────────────────────────────
 
 
-def test_schema_rejection_rollback_integration(embedded_client, remote_client, mongo_uri, db_name):
-    """A document that fails server-side schema validation is rolled back locally."""
+def test_schema_rejection_blocks_push_integration(
+    embedded_client, remote_client, mongo_uri, db_name
+):
+    """A rejected write is quarantined without silently changing local data."""
     remote_coll_name = "validated"
 
     remote_client[db_name].create_collection(
@@ -368,7 +527,7 @@ def test_schema_rejection_rollback_integration(embedded_client, remote_client, m
             "mode": "bidirectional",
             "conflict_resolution": "lww",
             "use_change_stream_pull": False,
-            "schema_rejection_strategy": "rollback",
+            "schema_rejection_strategy": "quarantine",
             "oplog_auto_compact": False,
         },
     )
@@ -381,13 +540,14 @@ def test_schema_rejection_rollback_integration(embedded_client, remote_client, m
     coll.update_one({"_id": "v1"}, {"$set": {"status": "INVALID_VALUE"}})
     assert coll.find_one({"_id": "v1"})["status"] == "INVALID_VALUE"
 
-    mgr.push()
+    with pytest.raises(RuntimeError, match="requires review"):
+        mgr.push()
 
     local_doc = coll.find_one({"_id": "v1"})
-    assert (
-        local_doc["status"] == "active"
-    ), "After schema rejection rollback, local doc should revert to server version"
+    assert local_doc["status"] == "INVALID_VALUE"
+    assert remote_client[db_name][remote_coll_name].find_one({"_id": "v1"})["status"] == "active"
     assert mgr.status()["schema_rejections"] >= 1
+    assert mgr.status()["dlq_depth"] == 1
     mgr.stop()
 
 

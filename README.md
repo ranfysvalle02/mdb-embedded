@@ -2,6 +2,49 @@
 
 **SQLite for the MongoDB world.**
 
+> **Storage upgrade:** Releases through 1.2.8 could mix data from different
+> database names. This version refuses to open non-empty legacy stores because
+> their ownership cannot be inferred. Back up the old store, inspect and export
+> records using the old release, assign ownership from an independent trusted
+> source, and import into a new empty store. Recreate indexes and reconcile
+> sync state separately; do not copy old checkpoints into the new store.
+> The unscoped Rust, Node.js, and C database APIs cannot open the new
+> namespace-aware Python store; use separate stores for those APIs.
+>
+> Sync is experimental. An interrupted or failed remote write can require
+> explicit operator recovery; test against disposable databases before use.
+> Run only one sync manager per local store; concurrent managers are not
+> coordinated.
+> See [SYNC-NOTES.md](SYNC-NOTES.md).
+>
+> The local `find_one_and_update` API is not PyMongo-compatible: it does not
+> accept `upsert` or `projection`, uses `"before"` / `"after"` strings, and
+> its current implementation does not guarantee atomicity under concurrency.
+> For an atomic ownership-scoped upsert, use PyMongo directly against MongoDB,
+> with a unique document identifier and an ownership predicate. Handle duplicate
+> key errors when an existing identifier belongs to another owner; do not
+> emulate this with separate local reads and writes.
+
+For example, against a real MongoDB server:
+
+```python
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
+coll = MongoClient("mongodb://localhost:27017")["app"]["items"]
+try:
+    item = coll.find_one_and_update(
+        {"_id": item_id, "owner_id": owner_id},
+        {"$set": {"value": value}, "$setOnInsert": {"owner_id": owner_id}},
+        upsert=True,
+        projection={"owner_id": 1, "value": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+except DuplicateKeyError:
+    # The identifier already exists but did not match the owner.
+    raise PermissionError("Item is not available to this owner") from None
+```
+
 `pip install smongo` -- an embedded, local-first MongoDB engine built on **[redb](https://github.com/cberner/redb)** and Rust (**smongo-engine**). Same document model, same MQL, same wire protocol. No `mongod`, no Docker, no network. Just `import` and go.
 
 The same ecological niche as SQLite -- embedded, zero-config, in-process -- but for the document model instead of relational. It's not a replacement for `mongod` in production. For local-first apps, dev/test without Docker, edge computing, AI/RAG pipelines, and "same MQL everywhere" architectures, it fills a gap that nothing else quite does.
@@ -237,12 +280,12 @@ Every mutation (insert, update, delete, index create/drop) is append-logged to a
 
 ### Bidirectional Sync
 `SyncManager` syncs local state to any MongoDB-compatible remote:
-- **Push**: tail the oplog, batch `bulk_write` to remote, auto-compact after checkpoint
+- **Push**: apply oplog operations in order, checkpoint each confirmed operation, then auto-compact
 - **Pull**: change streams (preferred) or timestamp-based polling, merge remote changes locally
 - **Index sync**: index definitions flow both directions
 - **Conflict resolution**: Last-Write-Wins, local-wins, remote-wins, field-level merge, or a custom callable
 - **Vector clocks**: per-document causal ordering across replicas -- concurrent conflicts invoke the resolver, causal updates apply automatically
-- **Checkpointing**: survives crashes and restarts via persisted sync checkpoint keys in the local store
+- **Checkpointing**: persists checkpoints and in-flight writes; uncertain outcomes require explicit operator resolution
 - **Auto-sync**: background thread with configurable interval
 - **Hybrid mode**: `MongoClient("local://...", sync="mongodb+srv://...")` auto-registers and starts sync
 - **Exponential backoff**: on consecutive failures, backoff doubles up to 300s
@@ -308,7 +351,7 @@ sync_config = {
 ```
 
 ### Local-first architecture
-All reads and writes hit **local redb** (via **smongo-engine**) — zero network latency, works fully offline. The oplog accumulates mutations while disconnected; nothing is lost. When connectivity returns, the sync thread picks up from its last checkpoint and pushes/pulls everything that was missed. The wire protocol server means local clients (other apps, mongosh, Compass, LangChain) can connect over TCP without knowing it's not a "real" MongoDB.
+All local reads and writes hit **local redb**. The oplog accumulates mutations while disconnected; push resumes from its checkpoint unless a remote outcome is uncertain, in which case operator review is required. Oplog overflow and sync conflicts require explicit recovery policies.
 
 ### Edge Computing
 smongo turns any device into a MongoDB-compatible edge node. Each device runs its own embedded engine, writes locally at full speed, and syncs to a central Atlas cluster with MQL-scoped filters. The central hub aggregates data from the entire fleet; each device sees only its own data.
@@ -350,19 +393,15 @@ Each document carries a `_vclock` (vector clock) with per-node counters. When a 
 The LWW resolver no longer trusts wall-clock timestamps blindly. When both documents carry `_vclock`, the tiebreaker uses the lexicographically highest `node_id` in each vector clock -- deterministic and clock-independent. A client with a skewed system clock cannot steal wins. The `_lastModified` timestamp is only consulted as a secondary signal for legacy documents that lack vector clocks.
 
 **A change that succeeds locally but fails server-side schema validation.**
-When a push fails with MongoDB error code `121` (DocumentValidationFailure), the sync layer reacts based on `schema_rejection_strategy`:
-- `"rollback"` (default): pull the server's version of the document and overwrite the local copy (or delete it if the server has no copy).
-- `"quarantine"`: leave the local document untouched; the failed op is permanently quarantined in the dead-letter queue.
-- `"ignore"`: legacy behavior.
-
-```python
-sync_config = {"schema_rejection_strategy": "rollback"}
-```
+When a push fails with MongoDB error code `121` (DocumentValidationFailure),
+the local document is preserved, the error is recorded in the DLQ, and push
+stops for operator review. Only `schema_rejection_strategy="quarantine"` is
+supported.
 
 **Oplog overflow -- too much data written without syncing.**
 If the client writes so much data that oplog auto-compaction (or manual `compact_oplog`) removes entries the push checkpoint refers to, the sync layer detects this by comparing the checkpoint against the oldest oplog key. When overflow is detected, it triggers a full resync based on `overflow_strategy`:
-- `"server_wins"` (default): reset all checkpoints, drop local data, re-pull everything from the server.
-- `"error"`: raise `SyncOverflowError` so the application can handle recovery.
+- `"error"` (default): raise `SyncOverflowError` so the application can handle recovery.
+- `"server_wins"`: reset all checkpoints, drop local data, re-pull everything from the server.
 
 A manual escape hatch is always available:
 
@@ -371,7 +410,7 @@ sync.force_full_resync("mydb", "mycollection")
 # → {"ns": "mydb.mycollection", "winner": "server", "docs_synced": 1234}
 ```
 
-The general correctness property: **all clients and server(s) end up with the same data after a sync completes**, either not losing changes or losing them in a predictable, documented way. When sync *can't* complete (oplog overflow, permanent DLQ failures), one winning side is picked deterministically so replicas converge rather than silently diverge. See [SYNC-NOTES.md](SYNC-NOTES.md) for the full engineering notes.
+Sync convergence is not guaranteed after failures or conflicting writes; monitor errors and resolve uncertain outcomes explicitly. See [SYNC-NOTES.md](SYNC-NOTES.md).
 
 ### Wire Protocol Server
 smongo speaks the real MongoDB binary protocol (OP_MSG, OP_COMPRESSED, OP_QUERY). Point `mongosh`, PyMongo, Compass, or any MongoDB driver at `localhost:27018` and they'll talk to the embedded engine as if it were a real `mongod`. The Docker Compose setup exposes the wire server on port 27018 alongside the web dashboard -- `docker compose up` and connect Compass immediately. Small database, real protocol.
@@ -415,6 +454,12 @@ Runs the full embedded engine locally -- indexes, queries, aggregation, oplog --
 **Development install:** Run `pip install` / `make install-dev` from the **repository root** (next to `pyproject.toml`). That file pins `[tool.maturin]` — `manifest-path = rust/smongo-py/Cargo.toml` and `module-name = smongo._smongo_core`. Running `maturin develop` only inside `rust/smongo-py/` can install an extension that does not match the editable `smongo` package, so you see missing methods on `RedbLocalCollection` and similar foot-guns. Use `make install-dev`, `pip install -e ".[dev,all]"`, or `make build-debug` (rebuild extension only, still from root). For a release build of the extension: from root, `python -m maturin develop --release --manifest-path rust/smongo-py/Cargo.toml`.
 
 **One Python:** `make` defaults to `./.venv/bin/python` when that path exists, so `pip install -e` and `maturin develop` target the same interpreter. If `PYTHON` is unset and you have no `.venv`, it falls back to `python3` on `PATH`. Creating a venv first (`python3 -m venv .venv && make install-dev`) avoids mixing pyenv/global installs with a project `.venv`.
+
+**PyPI release:** Configure a PyPI trusted publisher for owner `ranfysvalle02`,
+repository `mdb-embedded`, workflow `publish.yml`, and environment `pypi`.
+After the release commit passes CI on `main`, run `gh workflow run publish.yml
+--ref main`. The workflow builds Python 3.11–3.13 wheels and a source distribution
+and publishes using short-lived credentials.
 
 ---
 
@@ -572,7 +617,7 @@ coll.delete_one({"x": 2})
 coll.delete_many({"x": {"$lt": 5}})
 coll.count_documents({"x": {"$gte": 1}})
 
-# Atomic find-and-modify
+# Find-and-modify (local atomicity limitations apply; see above)
 coll.find_one_and_update({"x": 1}, {"$set": {"x": 10}}, return_document="after")
 coll.find_one_and_replace({"x": 1}, {"x": 99, "replaced": True})
 coll.find_one_and_delete({"x": 99})

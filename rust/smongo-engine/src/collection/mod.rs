@@ -347,13 +347,13 @@ impl<S: StorageSession> Collection<S> {
     /// Create a collection with a custom storage table name.
     ///
     /// Use this when you need a namespaced table like `mydb_users`.
-    pub fn with_table_uri(session: S, name: &str, table_uri: &str) -> CollectionResult<Self> {
+    pub fn with_table_uri(session: S, _name: &str, table_uri: &str) -> CollectionResult<Self> {
         session.create_table(table_uri)?;
 
         Ok(Collection {
             session,
             table_name: table_uri.to_string(),
-            collection_name: name.to_string(),
+            collection_name: table_uri.to_string(),
             validator: None,
             oplog: None,
             index_cache: RefCell::new(None),

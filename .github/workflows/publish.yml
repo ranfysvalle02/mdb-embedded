@@ -1,0 +1,104 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful CI for this main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq '.total_count')
+          test "$count" -gt 0
+      - uses: actions/checkout@v4
+      - name: Check release versions
+        run: |
+          python - <<'PY'
+          import ast
+          import pathlib
+          import tomllib
+
+          project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          workspace = tomllib.loads(pathlib.Path("rust/Cargo.toml").read_text())
+          module = ast.parse(pathlib.Path("smongo/__init__.py").read_text())
+          version = next(
+              ast.literal_eval(node.value)
+              for node in module.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "__version__"
+                      for target in node.targets)
+          )
+          assert project["project"]["version"] == workspace["workspace"]["package"]["version"] == version
+          PY
+
+  wheels:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, macos-14-arm64]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - python: "3.11"
+            linux_interpreter: /opt/python/cp311-cp311/bin/python
+          - python: "3.12"
+            linux_interpreter: /opt/python/cp312-cp312/bin/python
+          - python: "3.13"
+            linux_interpreter: /opt/python/cp313-cp313/bin/python
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist --interpreter ${{ matrix.os == 'ubuntu-latest' && matrix.linux_interpreter || 'python' }}
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/*
+          if-no-files-found: error
+
+  sdist:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions-sdist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/smongo/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: distributions-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

@@ -12,6 +12,111 @@ use crate::query::eval_query;
 use crate::storage::{StorageCursor, StorageSession};
 use crate::update::apply_update;
 
+fn project_value(value: &Bson, fields: &Document, inclusion: bool) -> Bson {
+    match value {
+        Bson::Array(items) => Bson::Array(
+            items
+                .iter()
+                .map(|item| project_value(item, fields, inclusion))
+                .collect(),
+        ),
+        Bson::Document(source) => {
+            let mut result = if inclusion {
+                Document::new()
+            } else {
+                source.clone()
+            };
+            for (field, selection) in fields {
+                if let Some(subfields) = selection.as_document() {
+                    if let Some(value) = source.get(field) {
+                        if matches!(value, Bson::Document(_) | Bson::Array(_)) {
+                            result.insert(field, project_value(value, subfields, inclusion));
+                        }
+                    }
+                } else if inclusion {
+                    if let Some(value) = source.get(field) {
+                        result.insert(field, value.clone());
+                    }
+                } else {
+                    result.remove(field);
+                }
+            }
+            Bson::Document(result)
+        }
+        _ => value.clone(),
+    }
+}
+
+fn project_find(docs: Vec<Document>, projection: &Document) -> CollectionResult<Vec<Document>> {
+    if projection.is_empty() {
+        return Ok(docs);
+    }
+    let mut inclusion = false;
+    let mut exclusion = false;
+    let mut id_excluded = false;
+    let mut fields = Document::new();
+    for (field, value) in projection {
+        let included = match value {
+            Bson::Boolean(v) => *v,
+            Bson::Int32(v) => *v != 0,
+            Bson::Int64(v) => *v != 0,
+            _ => {
+                return Err(CollectionError::Other(
+                    "unsupported find projection expression".into(),
+                ))
+            }
+        };
+        if field == "_id" {
+            id_excluded = !included;
+            continue;
+        }
+        inclusion |= included;
+        exclusion |= !included;
+        let parts: Vec<_> = field.split('.').collect();
+        let mut current = &mut fields;
+        for part in &parts[..parts.len() - 1] {
+            if !current.contains_key(*part) {
+                current.insert(*part, Document::new());
+            }
+            current = current
+                .get_document_mut(*part)
+                .map_err(|_| CollectionError::Other("conflicting projection paths".into()))?;
+        }
+        if current.contains_key(parts[parts.len() - 1]) {
+            return Err(CollectionError::Other(
+                "conflicting projection paths".into(),
+            ));
+        }
+        current.insert(parts[parts.len() - 1], true);
+    }
+    if inclusion && exclusion {
+        return Err(CollectionError::Other(
+            "cannot mix inclusion and exclusion in a find projection".into(),
+        ));
+    }
+    if !inclusion && !exclusion {
+        inclusion = !id_excluded;
+    }
+    Ok(docs
+        .into_iter()
+        .map(|doc| {
+            let Bson::Document(mut projected) =
+                project_value(&Bson::Document(doc.clone()), &fields, inclusion)
+            else {
+                unreachable!()
+            };
+            if inclusion && !id_excluded {
+                if let Some(id) = doc.get("_id") {
+                    projected.insert("_id", id.clone());
+                }
+            } else if id_excluded {
+                projected.remove("_id");
+            }
+            projected
+        })
+        .collect())
+}
+
 impl<S: StorageSession> Collection<S> {
     /// Insert a single document into the collection
     ///
@@ -290,7 +395,7 @@ impl<S: StorageSession> Collection<S> {
         let plan = plan_query_full(
             &filter,
             &indexes,
-            options.projection.as_ref(),
+            None,
             options.sort.as_ref(),
             options.limit,
         );
@@ -323,8 +428,7 @@ impl<S: StorageSession> Collection<S> {
         }
 
         if let Some(ref proj_doc) = options.projection {
-            docs = stages::stage_project(docs, &Bson::Document(proj_doc.clone()))
-                .map_err(|e| CollectionError::Other(e.to_string()))?;
+            docs = project_find(docs, proj_doc)?;
         }
 
         Ok(docs)

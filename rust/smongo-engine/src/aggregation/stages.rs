@@ -56,6 +56,7 @@ pub fn stage_project(docs: Vec<Document>, projection: &Bson) -> AggregationResul
         proj_doc.get("_id"),
         Some(Bson::Int32(0)) | Some(Bson::Int64(0)) | Some(Bson::Boolean(false))
     );
+    let has_exclusion = has_exclusion || (proj_doc.len() == 1 && id_excluded);
 
     let mut results = Vec::with_capacity(docs.len());
 
@@ -1210,6 +1211,7 @@ pub fn stage_project_stream(input: DocStream, projection: &Bson) -> AggregationR
         proj_doc.get("_id"),
         Some(Bson::Int32(0)) | Some(Bson::Int64(0)) | Some(Bson::Boolean(false))
     );
+    let has_exclusion = has_exclusion || (proj_doc.len() == 1 && id_excluded);
 
     Ok(Box::new(input.map(move |result| {
         let doc = result?;

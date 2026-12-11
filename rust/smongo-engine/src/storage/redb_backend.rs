@@ -57,6 +57,7 @@ type PendingWriteMap = HashMap<String, Vec<PendingWrite>>;
 // RedbBackend
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct RedbBackend {
     db: Arc<Database>,
 }

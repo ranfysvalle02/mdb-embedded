@@ -618,8 +618,12 @@ impl ConnectionContext {
     }
 
     fn list_known_dbs(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let dbs = self.dbs.lock();
-        let keys: Vec<&str> = dbs.keys().map(|s| s.as_str()).collect();
+        let client = self.local_client.bind(py);
+        let keys: Vec<String> = if client.hasattr("list_database_names")? {
+            client.call_method0("list_database_names")?.extract()?
+        } else {
+            self.dbs.lock().keys().cloned().collect()
+        };
         let list = PyList::new(py, &keys)?;
         Ok(list.unbind())
     }

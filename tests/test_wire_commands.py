@@ -431,7 +431,7 @@ class TestAggregate:
 
 class TestAdmin:
     def test_list_databases(self, ctx):
-        ctx.get_db("mydb")
+        ctx.get_db("mydb").create_collection("items")
         resp = dispatch(ctx, {"listDatabases": 1, "$db": "admin"})
         assert resp["ok"] == 1.0
         names = [d["name"] for d in resp["databases"]]

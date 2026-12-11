@@ -180,6 +180,10 @@ class RedbClient:
             self._dbs[name] = RedbDB(rust_db, name)
         return self._dbs[name]
 
+    def list_database_names(self) -> list[str]:
+        """Return database names with persisted collections."""
+        return list(self._rust_client.list_database_names())
+
     def checkpoint(self) -> None:
         """
         Checkpoint operation (no-op for redb - transactions auto-commit).
@@ -255,13 +259,7 @@ class RedbDB:
 
     def list_collection_names(self) -> list[str]:
         """Return all collection names (on-disk plus opened handles)."""
-        try:
-            rust_names = list(self._rust_db.list_collection_names())
-        except RuntimeError as e:
-            # RuntimeError from Rust FFI is expected when the DB has never
-            # been written to (empty table set).  All other errors propagate.
-            log.debug("list_collection_names: %s", e)
-            rust_names = []
+        rust_names = list(self._rust_db.list_collection_names())
         merged = set(rust_names) | set(self._collections.keys())
         return sorted(merged)
 
@@ -593,7 +591,7 @@ class RedbCollection:
         }
         if name is not None:
             opts_doc["name"] = name
-        expire = kwargs.get("expireAfterSeconds") or kwargs.get("expire_after_seconds")
+        expire = kwargs.get("expireAfterSeconds", kwargs.get("expire_after_seconds"))
         if expire is not None:
             opts_doc["expire_after_seconds"] = int(expire)
         pfe = kwargs.get("partialFilterExpression")

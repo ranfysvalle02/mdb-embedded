@@ -12,16 +12,20 @@ Indexes sync bidirectionally, but the mechanism is different in each direction.
 
 `create_index()` and `drop_index()` log oplog entries (`"index_create"`, `"index_drop"`) containing the key spec and options. During push, the sync layer reads those entries and calls PyMongo's `create_index()` / `drop_index()` on the remote collection. This works because both sides interpret `[("city", 1), ("age", -1)]` identically — smongo maintains real secondary indexes locally via **`smongo-engine` + redb**, while PyMongo tells `mongod` to create the same logical index remotely. The definitions are portable.
 
+Push reconciliation creates missing local indexes remotely but does not delete
+remote-only indexes. An explicit local `drop_index()` still produces a drop
+operation for the remote index with that name.
+
 ### Pull (remote → local)
 
-After pulling documents, `_pull_index_defs()` lists remote indexes via `list_indexes()` and creates any that don't exist locally, using `_internal=True` to prevent echo loops.
+After pulling documents, `_pull_index_defs()` lists remote indexes via `list_indexes()` and creates any that don't exist locally. The current native index implementation still logs these creations despite `_internal=True`.
 
 ### What syncs correctly
 
 - Single-field, compound, unique, and sparse indexes in both directions
 - Key specs `[(field, direction)]` are the same format on both sides
 - Index names are preserved across sync
-- `_internal=True` prevents pulled indexes from being re-pushed
+- Pulled index creations can be re-pushed; inspect option compatibility before enabling sync.
 
 ---
 
@@ -32,26 +36,16 @@ After pulling documents, `_pull_index_defs()` lists remote indexes via `list_ind
 `_pull_index_defs()` is **additive-only** -- it creates missing indexes but never drops indexes that exist locally but were removed remotely. If someone drops an index on Atlas, the local side will keep it. Push-side drops work fine (they go through the oplog).
 
 **Impact:** Local index bloat over time if remote indexes are frequently dropped.
-**Workaround:** Manually drop stale local indexes, or add a reconciliation step that compares local and remote index sets and removes orphans.
+**Caution:** An explicit local index drop is propagated to the remote. Verify
+ownership and coordinate any removal with remote applications first.
 
-### 2. Exotic index options are silently dropped on pull
+### 2. Index option compatibility is limited
 
-`_pull_index_defs()` explicitly extracts only `unique` and `sparse` from remote index definitions:
-
-```python
-local_coll.create_index(
-    [(f, int(d)) for f, d in keys],
-    name=name,
-    unique=ridx.get("unique", False),
-    sparse=ridx.get("sparse", False),
-    _internal=True,
-)
-```
-
-If the remote index has `partialFilterExpression`, `collation`, `weights` (text index), `expireAfterSeconds` (TTL), or `wildcardProjection`, those options will be silently lost during pull.
-
-**Impact:** Pulled indexes may have different behavior than their remote counterparts.
-**Fix:** Forward all supported `**kwargs` from the remote index definition.
+Sync forwards supported unique, sparse, TTL, partial-filter and collation
+options. Some remote options, such as wildcard projections, are not supported;
+non-numeric index directions may fail during pull. Verify index definitions and
+local query behavior before using sync. Local index creation currently logs even
+when `_internal=True`, so pulled index definitions may be pushed back.
 
 ### 3. Atlas Search indexes are a different universe
 
@@ -77,9 +71,28 @@ smongo has a `geo.py` module, but geospatial index types behave differently from
 
 ## Sync Checkpoint and Oplog Behavior
 
-### 6. ~~Checkpoint advances even on partial batch failure~~ (FIXED in 0.9.1)
+### 6. Checkpoint advancement on partial batch failure
 
-**Fixed.** The checkpoint now advances only to `safe_key` (the last key from a fully successful batch). Partially failed batches leave the checkpoint unchanged, so failed ops are retried on the next sync cycle. `_flush_bulk()` also returns per-op success counts and logs individual `writeErrors`.
+Push sends one oplog operation at a time in order, regardless of `batch_size`.
+Only one sync manager may operate on a local store at a time; separate managers
+are not coordinated.
+Before contacting the remote it persists an in-flight key; after success it
+atomically advances the checkpoint and clears that key. A crash or error between
+those steps leaves an uncertain outcome and blocks further push. This avoids
+automatically replaying an applied non-idempotent write or sending later writes
+out of order; it does not provide automatic exactly-once delivery.
+
+Inspect the remote operation and local oplog, then explicitly resolve it:
+
+```python
+# Only after independently verifying whether that exact operation was applied:
+sync.resolve_push_inflight("mydb", "items", outcome="applied")
+# Or, if it definitely was not applied:
+sync.resolve_push_inflight("mydb", "items", outcome="not_applied")
+```
+
+`applied` advances past the operation; `not_applied` permits retry. Choosing
+incorrectly can lose or duplicate a write. Neither option is safe to guess.
 
 ### 7. Oplog auto-compact truncates up to `safe_key`
 
@@ -94,7 +107,11 @@ After a successful push, if `oplog_auto_compact` is enabled (default), the sync 
 
 ### 8b. Dead-letter queue for failed ops (Added in 0.9.3)
 
-When individual ops within a `bulk_write` fail, they are now captured in `table:__sync_dlq` instead of being logged and forgotten. Each DLQ entry stores the original oplog entry, error code, message, retry count, and next-retry timestamp. A sweep at the start of each push cycle retries eligible entries with exponential backoff. After `max_dlq_retries` (default 5), entries are marked `permanently_failed`. `status()` exposes `dlq_depth` and `dlq_permanent_failures` for monitoring.
+Failed writes are recorded in `table:__sync_dlq`; the original operation remains
+in the oplog. Push blocks while DLQ entries remain and does not automatically
+replay them. Resolving the associated in-flight operation removes its DLQ
+entry. `status()` exposes `dlq_depth` and `dlq_permanent_failures`. Older or
+unassociated DLQ entries require manual investigation.
 
 ---
 
@@ -201,7 +218,9 @@ If you change a selective sync filter (e.g., widen it to include documents that 
 
 ### 20. ~~Tombstone registry is in-memory only~~ (FIXED in 0.9.2)
 
-**Fixed.** `TombstoneRegistry` is backed by a durable engine table (`table:__tombstones`, key=doc_id, value=deletion_timestamp). Tombstones survive process restarts. The `mark_deleted()` / `is_tombstoned()` / `expire()` API is unchanged. A threading lock protects concurrent access.
+`TombstoneRegistry` uses a durable engine table (`table:__tombstones`) with
+namespace-qualified document keys. Tombstones survive process restarts and a
+threading lock protects concurrent access.
 
 ---
 
@@ -225,23 +244,10 @@ The compose file may use a named volume for the **local redb database path**. On
 
 ### 24. Server-side schema validation failures are now handled
 
-When a push operation fails with MongoDB error code `121` (DocumentValidationFailure), the sync layer now reacts based on the `schema_rejection_strategy` config:
-
-| Strategy | Behavior |
-|---|---|
-| `"rollback"` (default) | Pull the server's version of the document and overwrite the local copy. If the server has no copy (rejected insert), delete the local document. |
-| `"quarantine"` | Leave the local document untouched. The failed op goes to the DLQ as `permanently_failed`. |
-| `"ignore"` | Legacy behavior: DLQ the op and move on. |
-
-Schema rejections are always marked `permanently_failed` in the DLQ (no retries -- the same invalid document will always fail). The `status()` dict includes a `schema_rejections` counter.
-
-```python
-sync_config = {
-    "schema_rejection_strategy": "rollback",  # or "quarantine" or "ignore"
-}
-```
-
-**Impact:** Documents that pass local validation but fail server-side validation are no longer silently stuck in the DLQ forever. The rollback strategy keeps client and server converged.
+When MongoDB rejects a write with code `121`, the local document is preserved,
+the failed operation is recorded in the DLQ, and push stops for review.
+Only `schema_rejection_strategy="quarantine"` is supported; other values are
+rejected. The `status()` dict includes a `schema_rejections` counter.
 
 ---
 
@@ -255,12 +261,12 @@ Behavior is controlled by the `overflow_strategy` config:
 
 | Strategy | Behavior |
 |---|---|
-| `"server_wins"` (default) | Automatically trigger a full resync: reset all checkpoints, drop local data, re-pull everything from the server. |
-| `"error"` | Raise `SyncOverflowError` so the application can handle recovery. |
+| `"server_wins"` | Automatically trigger a full resync: reset all checkpoints, drop local data, re-pull everything from the server. |
+| `"error"` (default) | Raise `SyncOverflowError` so the application can handle recovery. |
 
 ```python
 sync_config = {
-    "overflow_strategy": "server_wins",  # or "error"
+    "overflow_strategy": "error",  # "server_wins" discards local data
 }
 ```
 
@@ -315,7 +321,7 @@ This is the escape hatch for any unrecoverable sync state: oplog corruption, che
 | Tombstone expiry | Unit tested (0.9.2) | Covered |
 | Tombstone persistence | Unit tested (0.9.2) | Covered |
 | Large batch push (>batch_size) | Not tested | Gap |
-| Crash recovery / checkpoint | Unit tested (0.9.2, rollback path) | Partial |
+| Crash recovery / checkpoint | Unit + integration tested for interrupted push | Explicit operator resolution required for uncertain outcomes |
 | Concurrent namespace push | Unit tested (0.9.2, barrier) | Covered |
 | Resumable initial snapshot | Unit tested (0.9.2) | Covered |
 | Dead-letter queue | Unit tested (0.9.3) | Covered |
@@ -434,12 +440,12 @@ See [`examples/patterns/edge_fleet_sync.py`](examples/patterns/edge_fleet_sync.p
 ## Recommendations
 
 1. ~~**Enable replica set in docker-compose**~~ -- done in 0.9.3.
-2. **Implement pull-side index drop reconciliation** to prevent local index bloat.
+2. **Consider opt-in pull-side index drop reconciliation** while preserving application-managed indexes by default.
 3. **Forward all index options on pull**, not just `unique` and `sparse`.
 4. ~~**Fix checkpoint advancement on partial failure**~~ -- done in 0.9.1.
 5. ~~**Add integration tests for field_merge and change stream pull.**~~ -- change stream pull done in 0.9.3; field_merge still unit-only.
 6. ~~**Persist tombstones to durable storage**~~ -- done in 0.9.2.
 7. ~~**Document the `_lastModified` requirement**~~ -- LWW is now clock-skew-resilient via `_deterministic_lww` (0.9.4).
-8. ~~**Handle server-side schema validation failures**~~ -- done in 0.9.4; rollback, quarantine, and ignore strategies.
+8. **Handle server-side schema validation failures** -- quarantine preserves the local write and blocks further push until addressed.
 9. ~~**Detect and recover from oplog overflow**~~ -- done in 0.9.4; `force_full_resync()` + `overflow_strategy` config.
 10. ~~**Add multi-client convergence tests**~~ -- done in 0.9.4; unit and integration tests for 2+ clients.

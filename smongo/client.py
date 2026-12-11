@@ -268,23 +268,21 @@ class MongoClient:
         """Return the names of all databases.
 
         For remote connections this queries the server.  For the embedded
-        engine it returns the names of databases that have been accessed
-        during this session.
+        engine it returns persisted databases and databases accessed during this session.
         """
         if self.mode == "remote":
-            return self.client.list_database_names()  # type: ignore[no-any-return]
-        return sorted(self._databases.keys())
+            return sorted(set(self.client.list_database_names()) | set(self._databases))
+        return self.client.list_database_names()  # type: ignore[no-any-return]
 
     def drop_database(self, name: str) -> None:
         """Drop a database and all its collections."""
         if self.mode == "remote":
             self.client.drop_database(name)
         else:
-            if name in self._databases:
-                db = self._databases[name]
-                for coll_name in db.list_collection_names():
-                    db.drop_collection(coll_name)
-                del self._databases[name]
+            db = self[name]
+            for coll_name in db.list_collection_names():
+                db.drop_collection(coll_name)
+            del self._databases[name]
 
     def server_info(self) -> dict[str, Any]:
         """Return server/engine information.

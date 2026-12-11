@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import tempfile
 
@@ -23,6 +24,7 @@ def test_redb_oplog_reader_after_insert() -> None:
         reader = coll.get_oplog_reader()
         rows = reader.read_from(None, skip_internal=True)
         assert rows
+        assert reader.oldest_key() == rows[0][0]
         _key, entry = rows[-1]
         assert entry["op"] == "insert"
 
@@ -63,6 +65,25 @@ def test_redb_sync_kv_and_atomic_checkpoint() -> None:
         )
         after = reader.read_from(last_k, skip_internal=True)
         assert after == []
+        assert reader.oldest_key() == last_k
+
+
+def test_redb_oplog_reader_oldest_key_after_restart(tmp_path) -> None:
+    path = str(tmp_path / "db")
+    client = RedbClient(path)
+    coll = client.get_db("mydb").collection("items")
+    coll.insert_one({"_id": "a"})
+    checkpoint = coll.get_oplog_reader().oldest_key()
+    client.close()
+    del coll, client
+    gc.collect()
+
+    client = RedbClient(path)
+    try:
+        reader = client.get_db("mydb").collection("items").get_oplog_reader()
+        assert reader.oldest_key() == checkpoint
+    finally:
+        client.close()
 
 
 def test_tombstone_registry_redb() -> None:
@@ -76,6 +97,9 @@ def test_tombstone_registry_redb() -> None:
         )
         reg.mark_deleted("id1")
         assert reg.is_tombstoned("id1")
+        reg.mark_deleted("same", namespace="primary.items")
+        assert reg.is_tombstoned("same", namespace="primary.items")
+        assert not reg.is_tombstoned("same", namespace="preview.items")
 
 
 def test_redb_drop_collection_removes_data() -> None:

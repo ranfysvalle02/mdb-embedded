@@ -63,8 +63,8 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
         "delete_detection_enabled": True,
         "max_conflict_log_entries": 10_000,
         "validate_on_pull": False,
-        "schema_rejection_strategy": "rollback",
-        "overflow_strategy": "server_wins",
+        "schema_rejection_strategy": "quarantine",
+        "overflow_strategy": "error",
     }
 
     def __init__(
@@ -75,12 +75,20 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
 
         self._local = local_client
         self._atlas_uri = atlas_uri
-        self._remote: Any = _PyMongoClient(atlas_uri)
 
         cfg = dict(self.DEFAULT_CONFIG)
         if sync_config:
             cfg.update(sync_config)
+        if cfg["schema_rejection_strategy"] != "quarantine":
+            raise ValueError(
+                "Only schema_rejection_strategy='quarantine' is supported for safe push recovery"
+            )
+        if cfg["overflow_strategy"] not in ("error", "server_wins"):
+            raise ValueError("overflow_strategy must be 'error' or 'server_wins'")
+        if cfg["mode"] not in ("push_only", "pull_only", "bidirectional"):
+            raise ValueError("mode must be 'push_only', 'pull_only', or 'bidirectional'")
         self._config = cfg
+        self._remote: Any = _PyMongoClient(atlas_uri)
 
         resolver = cfg["conflict_resolution"]
         self._resolver_name: str = resolver if isinstance(resolver, str) else "custom"
@@ -110,6 +118,7 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
         self._last_cycle_pulled = 0
 
         self._ck_lock = threading.Lock()
+        self._push_lock = threading.Lock()
         self._ck_uri = "table:__sync_checkpoint"
         self._ts_uri = "table:__tombstones"
         self._dlq_uri = "table:__sync_dlq"
@@ -136,7 +145,7 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
         self._local_field_history: dict[tuple[str, Any], set[str]] = {}
         self._cumulative_field_history: dict[tuple[str, str], set[str]] = {}
         self._local_update_specs: dict[tuple[str, str], Document] = {}
-        self._vector_clocks: dict[str, VectorClock] = {}
+        self._vector_clocks: dict[tuple[str, str], VectorClock] = {}
         self._node_id: str = cfg.get("node_id", "local")
         self._crdt_fields: dict[str, str] = cfg.get("crdt_fields", {})
         self._conflict_log_uri = "table:__sync_conflict_log"
@@ -226,6 +235,11 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
                 "last_sync": self._last_sync_ts,
                 "last_error": str(self._last_error) if self._last_error else None,
                 "mode": self._config["mode"],
+                "overflow_strategy": self._config.get("overflow_strategy", "error"),
+                "schema_rejection_strategy": self._config.get(
+                    "schema_rejection_strategy", "quarantine"
+                ),
+                "oplog_auto_compact": self._config.get("oplog_auto_compact", True),
                 "state": self._state,
                 "pushed": self._pushed_count,
                 "pulled": self._pulled_count,
@@ -397,6 +411,10 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
         *sync_filter* is an MQL query dict (supports ``$$`` variable substitution).
         When provided, only documents matching the filter are pushed/pulled.
         """
+        if not db_name or "." in db_name or not coll_name:
+            raise ValueError(
+                "Sync requires a non-empty database name without dots and a collection"
+            )
         ns = f"{db_name}.{coll_name}"
         if ns in self._tracked:
             return
@@ -446,6 +464,31 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
         local_coll, remote_coll, _ = tup
         return self._force_full_resync(ns, local_coll, remote_coll, winner="server")
 
+    def resolve_push_inflight(self, db_name: str, coll_name: str, *, outcome: str) -> str:
+        """Resolve an interrupted push after independently checking the remote outcome.
+
+        ``applied`` advances the checkpoint; ``not_applied`` permits a retry.
+        A wrong choice can lose or duplicate a write.
+        """
+        if outcome not in ("applied", "not_applied"):
+            raise ValueError("outcome must be 'applied' or 'not_applied'")
+        ns = f"{db_name}.{coll_name}"
+        inflight_key = f"push_inflight:{ns}"
+        with self._push_lock:
+            key = self._get_checkpoint(inflight_key)
+            if key is None:
+                raise ValueError(f"No in-flight push for {ns}")
+            with self._ck_lock:
+                for dlq_key, raw in self._rust.sync_kv_scan(self._dlq_uri):
+                    record = json.loads(raw)
+                    if record.get("ns") == ns and record.get("entry", {}).get("_oplog_key") == key:
+                        self._rust.sync_kv_remove(self._dlq_uri, dlq_key)
+                if outcome == "applied":
+                    self._rust.sync_complete_push(self._ck_uri, f"push:{ns}", inflight_key, key)
+                else:
+                    self._rust.sync_kv_remove(self._ck_uri, inflight_key)
+            return key
+
     def _force_full_resync(
         self,
         ns: str,
@@ -460,6 +503,8 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
         without critical failures.
         """
         log.warning("Full resync triggered for %s (winner=%s)", ns, winner)
+        if self._get_checkpoint(f"push_inflight:{ns}") is not None:
+            raise RuntimeError(f"Resolve the in-flight push for {ns} before a full resync")
 
         ck_failures = 0
         for suffix in (
@@ -473,24 +518,13 @@ class SyncManager(_PushMixin, _PullMixin, _MetricsMixin, _DLQMixin):
                 try:
                     self._rust.sync_kv_remove(self._ck_uri, suffix)
                 except (KeyError, RuntimeError, OSError) as exc:
-                    log.debug("Failed to remove checkpoint %s: %s", suffix, exc)
-                except Exception as exc:
                     ck_failures += 1
-                    log.warning("Unexpected error removing checkpoint %s: %s", suffix, exc)
+                    log.warning("Failed to remove checkpoint %s: %s", suffix, exc)
 
         if ck_failures:
-            log.error(
-                "Full resync for %s aborted: %d checkpoint(s) could not be cleared",
-                ns,
-                ck_failures,
+            raise RuntimeError(
+                f"Full resync for {ns} aborted: {ck_failures} checkpoint removal(s) failed"
             )
-            return {
-                "ns": ns,
-                "winner": winner,
-                "docs_synced": 0,
-                "ok": False,
-                "error": f"{ck_failures} checkpoint removal(s) failed",
-            }
 
         docs_synced = 0
         if winner == "server":

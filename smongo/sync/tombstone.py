@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -36,8 +37,20 @@ class TombstoneRegistry:
         if not self._persistent:
             self._tombstones: dict[str, float] = {}
 
-    def mark_deleted(self, doc_id: Any) -> None:
-        key = str(doc_id)
+    @staticmethod
+    def _key(doc_id: Any, namespace: str | None) -> str:
+        if namespace is None:
+            return str(doc_id)
+        from bson.json_util import CANONICAL_JSON_OPTIONS, dumps
+
+        from smongo._smongo_core import to_pymongo
+
+        return json.dumps(
+            [namespace, dumps(to_pymongo(doc_id), json_options=CANONICAL_JSON_OPTIONS)]
+        )
+
+    def mark_deleted(self, doc_id: Any, *, namespace: str | None = None) -> None:
+        key = self._key(doc_id, namespace)
         with self._lock:
             if self._persistent_redb:
                 assert self._uri is not None and self._redb_client is not None
@@ -45,8 +58,8 @@ class TombstoneRegistry:
             else:
                 self._tombstones[key] = time.time()
 
-    def is_tombstoned(self, doc_id: Any) -> bool:
-        key = str(doc_id)
+    def is_tombstoned(self, doc_id: Any, *, namespace: str | None = None) -> bool:
+        key = self._key(doc_id, namespace)
         with self._lock:
             if self._persistent_redb:
                 assert self._uri is not None and self._redb_client is not None

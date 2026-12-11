@@ -583,10 +583,10 @@ impl<S: StorageSession> OplogReader<S> {
     /// Get the key of the oldest entry.
     pub fn oldest_key(&self) -> OplogResult<Option<String>> {
         let mut cursor = self.session.open_cursor(&self.oplog_uri)?;
-        if cursor.next().is_ok() {
-            Ok(Some(cursor.get_key_str()?))
-        } else {
-            Ok(None)
+        match cursor.next() {
+            Ok(()) => Ok(Some(cursor.get_key_str()?)),
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 }

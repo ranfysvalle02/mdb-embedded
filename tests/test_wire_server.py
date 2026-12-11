@@ -72,6 +72,21 @@ def coll(db):
 
 
 class TestPymongoCRUD:
+    def test_database_isolation_and_drop(self, client):
+        primary = client["isolation_primary"]["items"]
+        preview = client["isolation_preview"]["items"]
+        primary.insert_one({"_id": "same", "owner": "primary"})
+        preview.insert_one({"_id": "same", "owner": "preview"})
+        primary.create_index("owner", name="primary_idx")
+        preview.create_index("owner", name="preview_idx")
+        assert primary.find_one({"_id": "same"})["owner"] == "primary"
+        assert preview.find_one({"_id": "same"})["owner"] == "preview"
+        assert {"isolation_primary", "isolation_preview"} <= set(client.list_database_names())
+        client.drop_database("isolation_preview")
+        assert primary.find_one({"_id": "same"})["owner"] == "primary"
+        assert "primary_idx" in primary.index_information()
+        assert "isolation_preview" not in client.list_database_names()
+
     def test_insert_and_find(self, coll):
         coll.insert_one({"name": "Alice", "age": 30})
         docs = list(coll.find({}))

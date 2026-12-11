@@ -142,22 +142,9 @@ def _cmd_drop(ctx: ConnectionContext, cmd: CommandDoc, seqs: DocSequences) -> Re
 @_register("dropDatabase")
 def _cmd_drop_database(ctx: ConnectionContext, cmd: CommandDoc, seqs: DocSequences) -> ResponseDoc:
     db_name = cmd.get("$db", "test")
-    try:
-        db = ctx.get_db(db_name)
-        for coll_name in list(db._collections.keys()):
-            try:
-                coll = db.get_collection(coll_name)
-                for idx in list(coll.list_indexes()):
-                    try:
-                        coll.drop_index(idx["name"])
-                    except (KeyError, RuntimeError, OSError, ValueError, _StorageError):
-                        pass
-                coll.delete({}, multi=True)
-            except (KeyError, RuntimeError, OSError, ValueError, TypeError, _StorageError):
-                pass
-        db._collections.clear()
-    except (KeyError, RuntimeError, OSError, ValueError, TypeError, _StorageError) as exc:
-        log.debug("dropDatabase %s failed: %s", db_name, exc)
+    db = ctx.get_db(db_name)
+    for coll_name in db.list_collection_names():
+        db.drop_collection(coll_name)
     return {"dropped": db_name, "ok": 1.0}
 
 

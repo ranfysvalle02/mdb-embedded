@@ -22,12 +22,12 @@ pub struct CollectionView<'a, S: StorageSession = DefaultSession> {
 
 impl<'a, S: StorageSession> CollectionView<'a, S> {
     /// Create a view backed by the given session.
-    pub fn new(session: &'a S, name: &str, table_uri: &str) -> CollectionResult<Self> {
+    pub fn new(session: &'a S, _name: &str, table_uri: &str) -> CollectionResult<Self> {
         session.create_table(table_uri)?;
         Ok(CollectionView {
             session,
             table_name: table_uri.to_string(),
-            collection_name: name.to_string(),
+            collection_name: table_uri.to_string(),
         })
     }
 

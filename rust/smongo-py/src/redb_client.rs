@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::engine_errors::{map_collection_error, map_database_error};
 use bson::{Bson, Document};
 use smongo_engine::collection::{DeleteOptions, FindOptions, InsertOptions, UpdateOptions};
-use smongo_engine::database::{Database, TransactionSession};
+use smongo_engine::database::{namespaced_oplog_table, Database, TransactionSession};
 use smongo_engine::oplog::{OplogReader as EngineOplogReader, OplogWriter as EngineOplogWriter};
 use smongo_engine::{RedbBackend, RedbSession, StorageSession};
 
@@ -64,7 +64,7 @@ fn keys_to_document(keys: &Bound<'_, PyAny>) -> PyResult<Document> {
 
 /// Oplog URI string passed to sync helpers (historical `table:` prefix; stripped before redb I/O).
 fn sync_oplog_uri(db: &str, coll: &str) -> String {
-    format!("table:__oplog_{db}_{coll}")
+    format!("table:{}", namespaced_oplog_table(db, coll))
 }
 
 /// Redb-backed client owning a smongo-engine Database<RedbBackend>.
@@ -79,7 +79,7 @@ pub struct RedbLocalClient {
 impl RedbLocalClient {
     #[new]
     pub fn new(db_path: &str) -> PyResult<Self> {
-        let db = Database::open(db_path)
+        let db = Database::open_namespaced(db_path)
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to open redb: {}", e)))?;
 
         Ok(Self {
@@ -145,13 +145,21 @@ impl RedbLocalClient {
         Py::new(
             py,
             RedbLocalDB {
-                db: db.clone(),
+                db: Arc::new(db.scoped(name)),
                 db_name: name.to_string(),
                 collections: Mutex::new(HashMap::new()),
                 oplog_hub: self.oplog_hub.clone(),
                 txn_slot: self.txn_slot.clone(),
             },
         )
+    }
+
+    pub fn list_database_names(&self) -> PyResult<Vec<String>> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("client closed"))?
+            .list_scoped_database_names()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Sync: read UTF-8 checkpoint / DLQ value (`table:` prefix stripped for redb).
@@ -212,6 +220,26 @@ impl RedbLocalClient {
         let ot = strip_table_prefix(oplog_uri);
         db.redb_atomic_checkpoint_truncate_oplog(ck, checkpoint_key, checkpoint_val, ot, safe_key)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn sync_complete_push(
+        &self,
+        checkpoint_table_uri: &str,
+        checkpoint_key: &str,
+        inflight_key: &str,
+        value: &str,
+    ) -> PyResult<()> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("client closed"))?;
+        db.redb_complete_push(
+            strip_table_prefix(checkpoint_table_uri),
+            checkpoint_key,
+            inflight_key,
+            value,
+        )
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     pub fn close(&mut self) -> PyResult<()> {
@@ -309,7 +337,9 @@ impl RedbLocalDB {
         let coll = self.collection(py, name)?;
         // Force the engine to create the backing table so that
         // list_collection_names() can discover even empty collections.
-        let _ = self.db.collection(name);
+        self.db
+            .collection(name)
+            .map_err(|e| map_database_error(e, "create_collection"))?;
         if let Some(kw) = kwargs {
             if let Some(validator) = kw.get_item("validator")? {
                 let schema = if let Ok(vd) = validator.cast::<PyDict>() {
@@ -359,8 +389,8 @@ impl RedbLocalDB {
             .rename_collection(from, to)
             .map_err(|e| PyRuntimeError::new_err(format!("rename_collection: {e}")))?;
         // Best-effort rename of the oplog table.
-        let old_oplog = format!("__oplog_{}_{}", self.db_name, from);
-        let new_oplog = format!("__oplog_{}_{}", self.db_name, to);
+        let old_oplog = namespaced_oplog_table(&self.db_name, from);
+        let new_oplog = namespaced_oplog_table(&self.db_name, to);
         if let Ok(session) = self.db.open_storage_session() {
             let _ = session.rename_table(&old_oplog, &new_oplog);
         }
@@ -382,7 +412,7 @@ impl RedbLocalDB {
         self.db
             .drop_collection(name)
             .map_err(|e| PyRuntimeError::new_err(format!("drop_collection: {}", e)))?;
-        let oplog = format!("__oplog_{}_{}", self.db_name, name);
+        let oplog = namespaced_oplog_table(&self.db_name, name);
         if let Ok(session) = self.db.open_storage_session() {
             let _ = session.drop_table(&oplog);
         }
@@ -429,6 +459,17 @@ pub struct RedbOplogReaderBridge {
 
 #[pymethods]
 impl RedbOplogReaderBridge {
+    pub fn oldest_key(&self) -> PyResult<Option<String>> {
+        let oplog_table = namespaced_oplog_table(&self.db_name, &self.coll_name);
+        let session = self
+            .db
+            .open_storage_session()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        EngineOplogReader::new(session, &oplog_table)
+            .oldest_key()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
     #[pyo3(signature = (checkpoint_key=None, *, skip_internal=true))]
     pub fn read_from(
         &self,
@@ -436,7 +477,7 @@ impl RedbOplogReaderBridge {
         checkpoint_key: Option<String>,
         skip_internal: bool,
     ) -> PyResult<Vec<(String, Py<PyDict>)>> {
-        let oplog_table = format!("__oplog_{}_{}", self.db_name, self.coll_name);
+        let oplog_table = namespaced_oplog_table(&self.db_name, &self.coll_name);
         let session = self
             .db
             .open_storage_session()
@@ -728,7 +769,7 @@ impl RedbLocalCollection {
                 "compact_oplog is not allowed during an active multi-document transaction",
             ));
         }
-        let oplog_table = format!("__oplog_{}_{}", self.db_name, self.name);
+        let oplog_table = namespaced_oplog_table(&self.db_name, &self.name);
         let session = self
             .db
             .open_storage_session()
@@ -752,7 +793,7 @@ impl RedbLocalCollection {
         let guard = self.txn_slot.lock();
         if let Some(ref ts) = *guard {
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let doc = v
                 .find_one(filter)
@@ -787,7 +828,7 @@ impl RedbLocalCollection {
         let guard = self.txn_slot.lock();
         let result = if let Some(ref ts) = *guard {
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             v.insert_one(doc)
                 .map_err(|e| map_collection_error(e, "insert_one"))?
@@ -833,7 +874,7 @@ impl RedbLocalCollection {
         let guard = self.txn_slot.lock();
         if let Some(ref ts) = *guard {
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let mut ids = Vec::new();
             for doc in docs {
@@ -881,7 +922,7 @@ impl RedbLocalCollection {
                 ));
             }
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let doc = v
                 .find_one(query)
@@ -938,7 +979,7 @@ impl RedbLocalCollection {
                 ));
             }
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let docs = v.find(query).map_err(|e| map_collection_error(e, "find"))?;
             let results = PyList::empty(py);
@@ -1102,7 +1143,7 @@ impl RedbLocalCollection {
         let guard = self.txn_slot.lock();
         if let Some(ref ts) = *guard {
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             return v
                 .count_documents(Some(query))
@@ -1160,7 +1201,7 @@ impl RedbLocalCollection {
             }
             let _ = internal;
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let result = v
                 .update_one(query, update_doc)
@@ -1204,7 +1245,7 @@ impl RedbLocalCollection {
             }
             let _ = internal;
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let result = v
                 .update_many(query, update_doc)
@@ -1240,7 +1281,7 @@ impl RedbLocalCollection {
         if let Some(ref ts) = *guard {
             let _ = internal;
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let result = v
                 .delete_one(query)
@@ -1271,7 +1312,7 @@ impl RedbLocalCollection {
         if let Some(ref ts) = *guard {
             let _ = internal;
             let v = ts
-                .collection(&self.name)
+                .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
             let result = v
                 .delete_many(query)
