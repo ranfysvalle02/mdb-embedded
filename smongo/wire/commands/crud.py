@@ -10,15 +10,14 @@ Rust handler in ``rust/smongo-py/src/wire_commands/crud.rs`` instead.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, cast
 
 from bson import Int64
 
 from ...aggregation import Cursor
 from ...index import DuplicateKeyError
-from ...query import apply_update, get_value
+from ...query import get_value
 from ...schema import ValidationError
-from ...storage import UpdateResult
 from .._types import CommandDoc, DocSequences, ResponseDoc
 from ..bson_codec import normalize_inbound, normalize_outbound, normalize_outbound_docs
 from ..context import ConnectionContext, LastWriteResult
@@ -172,39 +171,17 @@ def _cmd_update(ctx: ConnectionContext, cmd: CommandDoc, seqs: DocSequences) -> 
             has_operators = isinstance(u, dict) and any(k.startswith("$") for k in u)
 
             if has_operators:
-                result = coll.update(q, u, multi=multi)
+                result = coll.update_wire(q, u, multi=multi, upsert=upsert)
             else:
-                target = coll.find_one(q)
-                if target:
-                    coll.find_one_and_replace({"_id": target["_id"]}, u)
-                    result = UpdateResult(1, 1)
-                else:
-                    result = UpdateResult(0, 0)
+                if multi:
+                    raise ValueError("multi update requires update operators")
+                result = coll.replace_one_wire(q, u, upsert=upsert)
 
-            if result.modified_count > 0:
-                n += result.modified_count
-                n_modified += result.modified_count
-            elif upsert and result.matched_count == 0:
-                if has_operators:
-                    new_doc = dict(q)
-                    for k in list(new_doc.keys()):
-                        if isinstance(new_doc[k], dict) and any(
-                            op.startswith("$") for op in new_doc[k]
-                        ):
-                            del new_doc[k]
-                    apply_update(new_doc, u)
-                else:
-                    new_doc = dict(u)
-
-                from ...objectid import ObjectId
-
-                if "_id" not in new_doc:
-                    new_doc["_id"] = ObjectId()
-                coll.insert_one(new_doc)
-                upserted.append({"index": i, "_id": new_doc["_id"]})
+            n += result.matched_count
+            n_modified += result.modified_count
+            if result.upserted_id is not None:
+                upserted.append({"index": i, "_id": normalize_outbound(result.upserted_id)})
                 n += 1
-            else:
-                n += result.matched_count
         except DuplicateKeyError as exc:
             write_errors.append({"index": i, "code": 11000, "errmsg": str(exc)})
             if ordered:
@@ -354,8 +331,6 @@ def _cmd_find_and_modify(
     new = cmd.get("new", False)
     upsert = cmd.get("upsert", False)
     fields = cmd.get("fields")
-    return_doc = "after" if new else "before"
-
     if remove:
         if sort_spec:
             matching = coll.find(query)
@@ -370,43 +345,18 @@ def _cmd_find_and_modify(
         update_spec = normalize_inbound(update_spec)
         has_operators = any(k.startswith("$") for k in update_spec)
 
-        if sort_spec:
-            matching = coll.find(query)
-            matching = _apply_sort(matching, sort_spec)
-        else:
-            first = coll.find_one(query)
-            matching = [first] if first else []
-
-        if matching:
-            target_filter = {"_id": matching[0]["_id"]}
-            if has_operators:
-                doc = coll.find_one_and_update(
-                    target_filter, update_spec, return_document=return_doc
-                )
-            else:
-                doc = coll.find_one_and_replace(
-                    target_filter, update_spec, return_document=return_doc
-                )
-        elif upsert:
-            if has_operators:
-                new_doc = dict(query)
-                for k in list(new_doc.keys()):
-                    if isinstance(new_doc[k], dict) and any(
-                        op.startswith("$") for op in new_doc[k]
-                    ):
-                        del new_doc[k]
-                apply_update(new_doc, update_spec)
-            else:
-                new_doc = dict(update_spec)
-
-            from ...objectid import ObjectId
-
-            if "_id" not in new_doc:
-                new_doc["_id"] = ObjectId()
-            coll.insert_one(new_doc)
-            doc = new_doc if new else None
-        else:
-            doc = None
+        return cast(
+            ResponseDoc,
+            coll.find_and_modify_wire(
+                query,
+                update_spec,
+                upsert=upsert,
+                return_after=new,
+                projection=fields,
+                sort=sort_spec,
+                replacement=not has_operators,
+            ),
+        )
     else:
         return make_error("InvalidOptions", "findAndModify requires 'remove' or 'update'")
 

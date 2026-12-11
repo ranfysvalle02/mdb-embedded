@@ -112,10 +112,20 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
 
     pub fn insert_one(&self, mut document: Document) -> CollectionResult<InsertOneResult> {
         let inserted_id = ensure_id(&mut document);
-        self.insert_into_indexes(&document)?;
-        let doc_bytes = serialize_document(&document)?;
         let key_str = extract_id_string(&document)?;
         let mut cursor = self.cursor()?;
+        cursor.set_key_str(&key_str);
+        match cursor.search() {
+            Ok(()) => {
+                return Err(CollectionError::UniqueConstraintViolation(format!(
+                    "duplicate _id: {inserted_id}"
+                )))
+            }
+            Err(crate::storage::StorageError::NotFound(_)) => {}
+            Err(err) => return Err(CollectionError::from(err)),
+        }
+        self.insert_into_indexes(&document)?;
+        let doc_bytes = serialize_document(&document)?;
         cursor.set_key_str(&key_str);
         cursor.set_value_raw(&doc_bytes);
         cursor.insert()?;
@@ -156,6 +166,11 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                 if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
                     let original = doc.clone();
                     apply_update(&mut doc, &update).map_err(CollectionError::UpdateError)?;
+                    if doc.get("_id") != original.get("_id") {
+                        return Err(CollectionError::UpdateError(
+                            "cannot modify immutable field _id".into(),
+                        ));
+                    }
                     if doc != original {
                         self.remove_from_indexes(&original)?;
                         self.insert_into_indexes(&doc)?;
@@ -202,6 +217,11 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                     matched += 1;
                     let original = doc.clone();
                     apply_update(&mut doc, &update).map_err(CollectionError::UpdateError)?;
+                    if doc.get("_id") != original.get("_id") {
+                        return Err(CollectionError::UpdateError(
+                            "cannot modify immutable field _id".into(),
+                        ));
+                    }
                     if doc != original {
                         modified += 1;
                         self.remove_from_indexes(&original)?;

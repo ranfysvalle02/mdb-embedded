@@ -7,6 +7,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-12-10
+
+### Fixed
+
+- Atomic PyMongo-style upserts for local collections and wire-protocol update,
+  replacement, and find-and-modify commands, including ownership conflicts,
+  return images, projections, and upsert metadata.
+- redb write transactions now reserve the writer before reading, preventing
+  concurrent sessions from losing updates or racing ownership checks.
+
 ## [1.2.0] — 2026-04-11
 
 ### Added

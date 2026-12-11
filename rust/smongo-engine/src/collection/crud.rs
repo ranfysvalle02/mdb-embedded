@@ -1,4 +1,4 @@
-use bson::{oid::ObjectId, Bson, Document};
+use bson::{Bson, Document};
 use std::marker::PhantomData;
 
 use super::cursor::{FindCursor, FindCursorState, OwnedFindIter};
@@ -117,6 +117,20 @@ fn project_find(docs: Vec<Document>, projection: &Document) -> CollectionResult<
         .collect())
 }
 
+fn build_upsert_document(filter: &Document, update: &Document) -> CollectionResult<Document> {
+    let mut doc = extract_equality_fields(filter);
+    let original_id = doc.get("_id").cloned();
+    crate::update::apply_update_for_upsert(&mut doc, update)
+        .map_err(CollectionError::UpdateError)?;
+    if original_id.is_some() && doc.get("_id") != original_id.as_ref() {
+        return Err(CollectionError::UpdateError(
+            "cannot modify immutable field _id".into(),
+        ));
+    }
+    ensure_id(&mut doc);
+    Ok(doc)
+}
+
 impl<S: StorageSession> Collection<S> {
     /// Insert a single document into the collection
     ///
@@ -150,11 +164,15 @@ impl<S: StorageSession> Collection<S> {
 
         self.validate_doc(&document)?;
 
+        let key_str = extract_id_string(&document)?;
+        if self.fetch_doc_by_id_str(&key_str)?.is_some() {
+            return Err(CollectionError::UniqueConstraintViolation(format!(
+                "duplicate _id: {inserted_id}"
+            )));
+        }
         self.insert_into_indexes(&document)?;
 
         let doc_bytes = serialize_document(&document)?;
-
-        let key_str = extract_id_string(&document)?;
 
         let mut cursor = self.cursor()?;
         cursor.set_key_str(&key_str);
@@ -202,16 +220,7 @@ impl<S: StorageSession> Collection<S> {
 
         self.with_batched_write(|col| {
             for doc in &documents {
-                col.insert_into_indexes(doc)?;
-                let doc_bytes = serialize_document(doc)?;
-                let key_str = extract_id_string(doc)?;
-                let mut cursor = col.cursor()?;
-                cursor.set_key_str(&key_str);
-                cursor.set_value_raw(&doc_bytes);
-                cursor.insert()?;
-
-                let id = doc.get("_id").cloned().unwrap_or(Bson::Null);
-                col.append_oplog_if_enabled("insert", id, Some(doc.clone()), opts.internal, None)?;
+                col.insert_one_inner(doc.clone(), opts.internal)?;
             }
             Ok(InsertManyResult {
                 inserted_ids: inserted_ids.clone(),
@@ -476,6 +485,175 @@ impl<S: StorageSession> Collection<S> {
         self.with_batched_write(|col| col.update_one_inner(filter, update, options))
     }
 
+    /// Atomically update or insert a document and return its requested image.
+    pub fn find_one_and_update(
+        &self,
+        filter: Document,
+        update: Document,
+        options: UpdateOptions,
+        return_after: bool,
+        projection: Option<Document>,
+    ) -> CollectionResult<Option<Document>> {
+        self.find_one_and_update_with_options(
+            filter,
+            update,
+            options,
+            return_after,
+            projection,
+            None,
+        )
+        .map(|(image, _)| image)
+    }
+
+    /// Atomic find-and-update with sort and write-result metadata.
+    pub fn find_one_and_update_with_options(
+        &self,
+        filter: Document,
+        update: Document,
+        options: UpdateOptions,
+        return_after: bool,
+        projection: Option<Document>,
+        sort: Option<Document>,
+    ) -> CollectionResult<(Option<Document>, UpdateResult)> {
+        if let Some(ref projection) = projection {
+            project_find(Vec::new(), projection)?;
+        }
+        self.with_batched_write(|col| {
+            let before = if let Some(sort) = sort {
+                col.find_one_with_options(
+                    filter.clone(),
+                    FindOptions { sort: Some(sort), ..Default::default() },
+                )?
+            } else {
+                let mut cursor = col.cursor()?;
+                let mut before = None;
+                loop {
+                    match cursor.next() {
+                        Ok(()) => {}
+                        Err(crate::storage::StorageError::NotFound(_)) => break,
+                        Err(err) => return Err(CollectionError::from(err)),
+                    }
+                    let doc = deserialize_document(&cursor.get_value_raw()?)?;
+                    if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
+                        before = Some(doc);
+                        break;
+                    }
+                }
+                before
+            };
+            let update_filter = match &before {
+                Some(doc) => bson::doc! { "_id": doc.get("_id").cloned().ok_or(CollectionError::MissingIdError)? },
+                None => filter,
+            };
+            let result = col.update_one_inner(update_filter, update, options)?;
+            let image = if return_after {
+                let id = before
+                    .as_ref()
+                    .and_then(|doc| doc.get("_id").cloned())
+                    .or_else(|| result.upserted_id.clone());
+                match id {
+                    Some(id) => col.find_one(bson::doc! { "_id": id })?,
+                    None => None,
+                }
+            } else {
+                before
+            };
+            let image = match (image, projection) {
+                (Some(doc), Some(projection)) => project_find(vec![doc], &projection)?.pop(),
+                (image, _) => image,
+            };
+            Ok((image, result))
+        })
+    }
+
+    /// Atomically replace or insert one document and return its requested image.
+    pub fn find_one_and_replace_with_options(
+        &self,
+        filter: Document,
+        mut replacement: Document,
+        options: UpdateOptions,
+        return_after: bool,
+        find_options: FindOptions,
+    ) -> CollectionResult<(Option<Document>, UpdateResult)> {
+        if replacement.keys().any(|key| key.starts_with('$')) {
+            return Err(CollectionError::UpdateError(
+                "replacement cannot contain update operators".into(),
+            ));
+        }
+        if let Some(ref projection) = find_options.projection {
+            project_find(Vec::new(), projection)?;
+        }
+        self.with_batched_write(|col| {
+            let before = col.find_one_with_options(
+                filter.clone(),
+                FindOptions {
+                    sort: find_options.sort,
+                    ..Default::default()
+                },
+            )?;
+            let existing_id = before.as_ref().and_then(|doc| doc.get("_id").cloned());
+            let filter_id = extract_equality_fields(&filter).get("_id").cloned();
+            let required_id = existing_id.as_ref().or(filter_id.as_ref());
+            if let Some(id) = required_id {
+                if replacement
+                    .get("_id")
+                    .is_some_and(|replacement_id| replacement_id != id)
+                {
+                    return Err(CollectionError::UpdateError(
+                        "cannot modify immutable field _id".into(),
+                    ));
+                }
+                replacement.insert("_id", id.clone());
+            }
+            let (image, result) = if let Some(before) = before {
+                let id = existing_id.ok_or(CollectionError::MissingIdError)?;
+                let modified = u64::from(before != replacement);
+                if modified > 0 {
+                    col.delete_one_inner(
+                        bson::doc! { "_id": id },
+                        DeleteOptions {
+                            internal: options.internal,
+                        },
+                    )?;
+                    col.insert_one_inner(replacement.clone(), options.internal)?;
+                }
+                (
+                    Some(if return_after { replacement } else { before }),
+                    UpdateResult {
+                        matched_count: 1,
+                        modified_count: modified,
+                        upserted_id: None,
+                    },
+                )
+            } else if options.upsert {
+                let id = ensure_id(&mut replacement);
+                col.insert_one_inner(replacement.clone(), options.internal)?;
+                (
+                    return_after.then_some(replacement),
+                    UpdateResult {
+                        matched_count: 0,
+                        modified_count: 0,
+                        upserted_id: Some(id),
+                    },
+                )
+            } else {
+                (
+                    None,
+                    UpdateResult {
+                        matched_count: 0,
+                        modified_count: 0,
+                        upserted_id: None,
+                    },
+                )
+            };
+            let image = match (image, find_options.projection) {
+                (Some(doc), Some(projection)) => project_find(vec![doc], &projection)?.pop(),
+                (image, _) => image,
+            };
+            Ok((image, result))
+        })
+    }
+
     fn update_one_inner(
         &self,
         filter: Document,
@@ -502,6 +680,11 @@ impl<S: StorageSession> Collection<S> {
 
                     apply_update(&mut doc, &update).map_err(CollectionError::UpdateError)?;
 
+                    if doc.get("_id") != original_doc.get("_id") {
+                        return Err(CollectionError::UpdateError(
+                            "cannot modify immutable field _id".into(),
+                        ));
+                    }
                     if doc != original_doc {
                         modified_count += 1;
                         self.update_in_indexes(&original_doc, &doc)?;
@@ -533,12 +716,7 @@ impl<S: StorageSession> Collection<S> {
         }
 
         if !found && options.upsert {
-            let mut new_doc = extract_equality_fields(&filter);
-            if !new_doc.contains_key("_id") {
-                new_doc.insert("_id", Bson::ObjectId(ObjectId::new()));
-            }
-            crate::update::apply_update_for_upsert(&mut new_doc, &update)
-                .map_err(CollectionError::UpdateError)?;
+            let new_doc = build_upsert_document(&filter, &update)?;
             let upserted_id = new_doc.get("_id").cloned().unwrap_or(Bson::Null);
             self.insert_one_inner(new_doc, options.internal)?;
             return Ok(UpdateResult {
@@ -607,6 +785,11 @@ impl<S: StorageSession> Collection<S> {
 
                     apply_update(&mut doc, &update).map_err(CollectionError::UpdateError)?;
 
+                    if doc.get("_id") != original_doc.get("_id") {
+                        return Err(CollectionError::UpdateError(
+                            "cannot modify immutable field _id".into(),
+                        ));
+                    }
                     if doc != original_doc {
                         modified_count += 1;
                         self.update_in_indexes(&original_doc, &doc)?;
@@ -636,12 +819,7 @@ impl<S: StorageSession> Collection<S> {
         }
 
         if matched_count == 0 && options.upsert {
-            let mut new_doc = extract_equality_fields(&filter);
-            if !new_doc.contains_key("_id") {
-                new_doc.insert("_id", Bson::ObjectId(ObjectId::new()));
-            }
-            crate::update::apply_update_for_upsert(&mut new_doc, &update)
-                .map_err(CollectionError::UpdateError)?;
+            let new_doc = build_upsert_document(&filter, &update)?;
             let upserted_id = new_doc.get("_id").cloned().unwrap_or(Bson::Null);
             self.insert_one_inner(new_doc, options.internal)?;
             return Ok(UpdateResult {

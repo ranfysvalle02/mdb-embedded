@@ -25,6 +25,13 @@ def db(client):
 
 
 class TestTransactionSession:
+    def test_close_aborts_active_transaction(self, client, db):
+        coll = db.collection("close_abort")
+        client.wire_txn_begin()
+        coll.insert_one({"_id": "uncommitted"})
+        client.close()
+        assert coll.find_one({"_id": "uncommitted"}) is None
+
     def test_activate_deactivate(self, client):
         txn = TransactionSession(client)
         assert get_active_txn_session() is None

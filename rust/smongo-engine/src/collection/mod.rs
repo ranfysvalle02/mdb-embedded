@@ -472,8 +472,10 @@ impl<S: StorageSession> Collection<S> {
     fn fetch_doc_by_id_str(&self, id: &str) -> CollectionResult<Option<Document>> {
         let mut data_cursor = self.cursor().map_err(CollectionError::from)?;
         data_cursor.set_key_str(id);
-        if data_cursor.search().is_err() {
-            return Ok(None);
+        match data_cursor.search() {
+            Ok(()) => {}
+            Err(crate::storage::StorageError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(CollectionError::from(err)),
         }
         let doc_bytes = data_cursor.get_value_raw().map_err(CollectionError::from)?;
         Ok(Some(deserialize_document(&doc_bytes)?))

@@ -1,6 +1,8 @@
 """Tests for smongo.client facade API."""
 
 import pytest
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from smongo.aggregation import Cursor
 from smongo.client import Collection, Database, MongoClient
@@ -171,6 +173,54 @@ class TestCollectionFacade:
         before = coll.find_one_and_update({"_id": "fau"}, {"$set": {"x": 99}})
         assert before["x"] == 1
         assert coll.find_one({"_id": "fau"})["x"] == 99
+
+    def test_find_one_and_update_pymongo_upsert(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["mydb"]["items"]
+        query = {"_id": "shared", "owner_id": "alice"}
+        update = {"$inc": {"n": 1}, "$setOnInsert": {"created": True}}
+        assert coll.find_one_and_update(query, update, upsert=True) is None
+        assert coll.find_one_and_update(
+            query,
+            update,
+            projection={"_id": 0, "n": 1, "created": 1},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        ) == {"n": 2, "created": True}
+        assert coll.find_one_and_update(
+            query,
+            {"$set": {"owner_id": "alice2"}},
+            ["owner_id"],
+            return_document=ReturnDocument.AFTER,
+        ) == {"_id": "shared", "owner_id": "alice2"}
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update(
+                {"_id": "shared", "owner_id": "bob"},
+                {"$set": {"n": 99}},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+        assert coll.find_one({"_id": "shared"})["n"] == 2
+
+    def test_find_one_and_update_invalid_projection_rolls_back(self, tmp_path):
+        coll = MongoClient(f"local://{tmp_path}/redb")["mydb"]["items"]
+        with pytest.raises(Exception, match="cannot mix"):
+            coll.find_one_and_update(
+                {"_id": "x"},
+                {"$set": {"x": 1}},
+                upsert=True,
+                projection={"x": 1, "y": 0},
+                return_document=ReturnDocument.AFTER,
+            )
+        assert coll.find_one({"_id": "x"}) is None
+
+    def test_find_one_and_update_returns_the_document_it_updated(self, tmp_path):
+        coll = MongoClient(f"local://{tmp_path}/redb")["mydb"]["items"]
+        coll.insert_many([{"_id": "a", "rank": 2}, {"_id": "b", "rank": 1}])
+        coll.create_index("rank")
+        before = coll.find_one_and_update({"rank": {"$gte": 1}}, {"$set": {"changed": True}})
+        changed = coll.find_one({"changed": True})
+        assert before["_id"] == changed["_id"]
 
     def test_find_one_and_delete(self, tmp_path):
         client = MongoClient(f"local://{tmp_path}/redb")

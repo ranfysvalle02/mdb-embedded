@@ -416,11 +416,18 @@ class RedbCollection:
         update: dict[str, Any],
         *,
         return_document: str = "before",
+        upsert: bool = False,
+        projection: dict[str, Any] | None = None,
         _internal: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically update one matching document; return pre- or post-image."""
         result = self._rust_coll.find_one_and_update(
-            query, update, return_document=return_document, internal=_internal
+            query,
+            update,
+            return_document=return_document,
+            internal=_internal,
+            upsert=upsert,
+            projection=projection,
         )
         if result is None:
             return None

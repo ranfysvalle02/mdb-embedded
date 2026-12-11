@@ -243,6 +243,11 @@ impl RedbLocalClient {
     }
 
     pub fn close(&mut self) -> PyResult<()> {
+        if let Some(session) = self.txn_slot.lock().take() {
+            session
+                .rollback_transaction()
+                .map_err(|e| PyRuntimeError::new_err(format!("close: {e}")))?;
+        }
         self.db.take();
         Ok(())
     }
@@ -665,30 +670,37 @@ impl RedbLocalCollection {
         Ok(out)
     }
 
-    pub(crate) fn find_one_and_update_core(
+    #[allow(clippy::too_many_arguments)]
+    fn find_one_and_update_atomic(
         &self,
         py: Python<'_>,
         filter: &Bound<'_, PyDict>,
         update_spec: &Bound<'_, PyAny>,
         return_document: &str,
         internal: bool,
+        upsert: bool,
+        projection: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let before_opt = self.find_one(py, filter, None)?;
-        let Some(before_py) = before_opt else {
-            return Ok(py.None().into_bound(py).into_any().unbind());
-        };
-        let before_copy =
-            crate::bson_helpers::shallow_copy_dict(py, before_py.bind(py).cast::<PyDict>()?)?
-                .unbind();
-        let update_dict = update_spec.cast::<PyDict>()?;
-        self.update_one(py, filter, update_dict, internal, false)?;
-        if return_document == "after" {
-            let after = self
-                .find_one(py, filter, None)?
-                .unwrap_or_else(|| before_py.clone_ref(py));
-            Ok(after.into_bound(py).into_any().unbind())
-        } else {
-            Ok(before_copy.into_bound(py).into_any().unbind())
+        let query = crate::bson_helpers::pydict_to_doc(filter)?;
+        let update = crate::bson_helpers::pydict_to_doc(update_spec.cast::<PyDict>()?)?;
+        let projection = projection
+            .map(crate::bson_helpers::pydict_to_doc)
+            .transpose()?;
+        let collection = self.engine_col()?;
+        let doc = collection
+            .find_one_and_update(
+                query,
+                update,
+                UpdateOptions { upsert, internal },
+                return_document == "after",
+                projection,
+            )
+            .map_err(|e| map_collection_error(e, "find_one_and_update"))?;
+        match doc {
+            Some(doc) => Ok(crate::bson_helpers::doc_to_pydict(py, &doc)?
+                .into_any()
+                .unbind()),
+            None => Ok(py.None()),
         }
     }
 
@@ -1103,7 +1115,8 @@ impl RedbLocalCollection {
         Ok(out.unbind())
     }
 
-    #[pyo3(signature = (filter, update, *, return_document="before", internal=false))]
+    #[pyo3(signature = (filter, update, *, return_document="before", internal=false, upsert=false, projection=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn find_one_and_update(
         &self,
         py: Python<'_>,
@@ -1111,8 +1124,136 @@ impl RedbLocalCollection {
         update: &Bound<'_, PyAny>,
         return_document: &str,
         internal: bool,
+        upsert: bool,
+        projection: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        self.find_one_and_update_core(py, filter, update, return_document, internal)
+        self.find_one_and_update_atomic(
+            py,
+            filter,
+            update,
+            return_document,
+            internal,
+            upsert,
+            projection,
+        )
+    }
+
+    #[pyo3(signature = (filter, update, *, upsert=false, return_after=false, projection=None, sort=None, replacement=false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_and_modify_wire(
+        &self,
+        py: Python<'_>,
+        filter: &Bound<'_, PyDict>,
+        update: &Bound<'_, PyDict>,
+        upsert: bool,
+        return_after: bool,
+        projection: Option<&Bound<'_, PyDict>>,
+        sort: Option<&Bound<'_, PyDict>>,
+        replacement: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let query = crate::bson_helpers::pydict_to_doc(filter)?;
+        let update = crate::bson_helpers::pydict_to_doc(update)?;
+        let projection = projection
+            .map(crate::bson_helpers::pydict_to_doc)
+            .transpose()?;
+        let sort = sort.map(crate::bson_helpers::pydict_to_doc).transpose()?;
+        let collection = self.engine_col()?;
+        let (image, result) = if replacement {
+            collection.find_one_and_replace_with_options(
+                query,
+                update,
+                UpdateOptions {
+                    upsert,
+                    internal: false,
+                },
+                return_after,
+                FindOptions {
+                    projection,
+                    sort,
+                    ..Default::default()
+                },
+            )
+        } else {
+            collection.find_one_and_update_with_options(
+                query,
+                update,
+                UpdateOptions {
+                    upsert,
+                    internal: false,
+                },
+                return_after,
+                projection,
+                sort,
+            )
+        }
+        .map_err(|e| map_collection_error(e, "findAndModify"))?;
+        let response = PyDict::new(py);
+        response.set_item("ok", 1.0)?;
+        if let Some(image) = image {
+            let image = crate::bson_helpers::doc_to_pydict(py, &image)?;
+            response.set_item(
+                "value",
+                crate::wire_codec::normalize_outbound(py, image.as_any())?,
+            )?;
+        } else {
+            response.set_item("value", py.None())?;
+        }
+        let last_error = PyDict::new(py);
+        last_error.set_item(
+            "n",
+            u8::from(result.matched_count > 0 || result.upserted_id.is_some()),
+        )?;
+        last_error.set_item("updatedExisting", result.matched_count > 0)?;
+        if let Some(id) = result.upserted_id {
+            let id = crate::bson_helpers::bson_to_py(py, &id)?;
+            last_error.set_item("upserted", crate::wire_codec::normalize_outbound(py, &id)?)?;
+        }
+        response.set_item("lastErrorObject", last_error)?;
+        Ok(response.unbind())
+    }
+
+    #[pyo3(signature = (filter, replacement, *, upsert=false))]
+    pub fn replace_one_wire(
+        &self,
+        py: Python<'_>,
+        filter: &Bound<'_, PyDict>,
+        replacement: &Bound<'_, PyDict>,
+        upsert: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let query = crate::bson_helpers::pydict_to_doc(filter)?;
+        let replacement = crate::bson_helpers::pydict_to_doc(replacement)?;
+        let (_, result) = self
+            .engine_col()?
+            .find_one_and_replace_with_options(
+                query,
+                replacement,
+                UpdateOptions {
+                    upsert,
+                    internal: false,
+                },
+                false,
+                FindOptions::default(),
+            )
+            .map_err(|e| map_collection_error(e, "replace_one"))?;
+        let result_dict = PyDict::new(py);
+        result_dict.set_item("matched_count", result.matched_count)?;
+        result_dict.set_item("modified_count", result.modified_count)?;
+        if let Some(id) = result.upserted_id {
+            result_dict.set_item("upserted_id", crate::bson_helpers::bson_to_py(py, &id)?)?;
+        }
+        Self::py_dict_to_update_result(py, &result_dict)
+    }
+
+    #[pyo3(signature = (filter, update, *, multi=false, upsert=false))]
+    pub fn update_wire(
+        &self,
+        py: Python<'_>,
+        filter: &Bound<'_, PyDict>,
+        update: &Bound<'_, PyAny>,
+        multi: bool,
+        upsert: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.update(py, filter, update, multi, upsert, false)
     }
 
     #[pyo3(signature = (filter, *, internal=false))]

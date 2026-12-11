@@ -360,7 +360,6 @@ fn cmd_update(
 
     let dup_key_err = py.None().into_bound(py);
     let validation_err = resolve_validation_err(py, ctx)?;
-    let objectid_cls = py.get_type::<crate::objectid::ObjectId>().into_any();
 
     let mut n: i64 = 0;
     let mut n_modified: i64 = 0;
@@ -397,85 +396,41 @@ fn cmd_update(
                 false
             };
 
-            let coll_b = coll_py.bind(py).borrow();
             let result_py: Py<PyAny> = if has_operators {
                 coll_py
                     .bind(py)
                     .borrow()
-                    .update(py, &q_dict, u_bound, multi, false, false)?
+                    .update(py, &q_dict, u_bound, multi, upsert, false)?
             } else {
-                match coll_b.find_one(py, &q_dict, None)? {
-                    Some(target_py) => {
-                        let target = target_py.bind(py);
-                        let target_id = target.get_item("_id")?;
-                        let id_filter = PyDict::new(py);
-                        id_filter.set_item("_id", target_id)?;
-                        coll_b.find_one_and_replace_core(
-                            py,
-                            &id_filter,
-                            u_bound.cast::<PyDict>()?,
-                            false,
-                            "before",
-                            false,
-                        )?;
-                        Py::new(py, crate::results::UpdateResult::new(py, 1, 1, None))?.into_any()
-                    }
-                    None => {
-                        Py::new(py, crate::results::UpdateResult::new(py, 0, 0, None))?.into_any()
-                    }
+                if multi {
+                    return Err(PyValueError::new_err(
+                        "multi update requires update operators",
+                    ));
                 }
+                coll_py.bind(py).borrow().replace_one_wire(
+                    py,
+                    &q_dict,
+                    u_bound.cast::<PyDict>()?,
+                    upsert,
+                )?
             };
             let result = result_py.bind(py);
 
             let mod_count: i64 = result.getattr("modified_count")?.extract()?;
             let match_count: i64 = result.getattr("matched_count")?.extract()?;
 
-            if mod_count > 0 {
-                n += mod_count;
-                n_modified += mod_count;
-            } else if upsert && match_count == 0 {
-                let new_doc = if has_operators {
-                    let new_doc = PyDict::new(py);
-                    for (k, v) in q_dict.iter() {
-                        if let Ok(vd) = v.cast::<PyDict>() {
-                            let has_op = vd.keys().iter().any(|kk: Bound<'_, PyAny>| {
-                                kk.extract::<String>()
-                                    .map(|s| s.starts_with('$'))
-                                    .unwrap_or(false)
-                            });
-                            if has_op {
-                                continue;
-                            }
-                        }
-                        new_doc.set_item(k, v)?;
-                    }
-                    crate::query_update::apply_update(&new_doc, u_bound, None, None)?;
-                    new_doc.into_any()
-                } else {
-                    let d = PyDict::new(py);
-                    if let Ok(ud) = u_bound.cast::<PyDict>() {
-                        for (k, v) in ud.iter() {
-                            d.set_item(k, v)?;
-                        }
-                    }
-                    d.into_any()
-                };
-
-                if new_doc.get_item("_id").is_err() || new_doc.get_item("_id")?.is_none() {
-                    let oid = objectid_cls.call0()?;
-                    new_doc.set_item("_id", &oid)?;
-                }
-                coll_py
-                    .bind(py)
-                    .borrow()
-                    .insert_one(py, new_doc.cast::<PyDict>()?, false)?;
+            let upserted_id = result.getattr("upserted_id")?;
+            n += match_count;
+            n_modified += mod_count;
+            if !upserted_id.is_none() {
                 let entry = PyDict::new(py);
                 entry.set_item("index", i)?;
-                entry.set_item("_id", new_doc.get_item("_id")?)?;
+                entry.set_item(
+                    "_id",
+                    crate::wire_codec::normalize_outbound(py, &upserted_id)?,
+                )?;
                 upserted_list.append(entry)?;
                 n += 1;
-            } else {
-                n += match_count;
             }
             Ok(())
         })();
@@ -827,7 +782,6 @@ fn cmd_find_and_modify(
     let new_flag = dict_get_bool(cmd, "new", false)?;
     let upsert = dict_get_bool(cmd, "upsert", false)?;
     let fields = cmd.get_item("fields")?;
-    let return_doc = if new_flag { "after" } else { "before" };
 
     let doc: Bound<'_, PyAny>;
 
@@ -879,101 +833,30 @@ fn cmd_find_and_modify(
                 false
             };
 
-            let matching = if let Some(ref sort) = sort_spec {
-                if sort.is_truthy()? {
-                    let m = coll_py.bind(py).borrow().find(py, &qd, None)?;
-                    apply_sort_py(py, m.bind(py).as_any(), sort)?
-                } else {
-                    match coll_py.bind(py).borrow().find_one(py, &qd, None)? {
-                        None => PyList::empty(py).into_any(),
-                        Some(d) => {
-                            let b = d.bind(py);
-                            PyList::new(py, [b])?.into_any()
-                        }
-                    }
-                }
-            } else {
-                match coll_py.bind(py).borrow().find_one(py, &qd, None)? {
-                    None => PyList::empty(py).into_any(),
-                    Some(d) => {
-                        let b = d.bind(py);
-                        PyList::new(py, [b])?.into_any()
-                    }
-                }
-            };
-
-            if matching.is_truthy()? && matching.len()? > 0 {
-                let first = matching.get_item(0)?;
-                let id_filter = PyDict::new(py);
-                id_filter.set_item("_id", first.get_item("_id")?)?;
-                if has_operators {
-                    doc = coll_py
-                        .bind(py)
-                        .borrow()
-                        .find_one_and_update_core(py, &id_filter, us_bound, return_doc, false)?
-                        .bind(py)
-                        .clone();
-                } else {
-                    doc = coll_py
-                        .bind(py)
-                        .borrow()
-                        .find_one_and_replace_core(
-                            py,
-                            &id_filter,
-                            us_bound.cast::<PyDict>()?,
-                            false,
-                            return_doc,
-                            false,
-                        )?
-                        .bind(py)
-                        .clone();
-                }
-            } else if upsert {
-                let objectid_cls = py.get_type::<crate::objectid::ObjectId>().into_any();
-
-                let new_doc = if has_operators {
-                    let nd = PyDict::new(py);
-                    for (k, v) in qd.iter() {
-                        if let Ok(vd) = v.cast::<PyDict>() {
-                            let has_op = vd.keys().iter().any(|kk: Bound<'_, PyAny>| {
-                                kk.extract::<String>()
-                                    .map(|s| s.starts_with('$'))
-                                    .unwrap_or(false)
-                            });
-                            if has_op {
-                                continue;
-                            }
-                        }
-                        nd.set_item(k, v)?;
-                    }
-                    crate::query_update::apply_update(&nd, us_bound, None, None)?;
-                    nd.into_any()
-                } else {
-                    let nd = PyDict::new(py);
-                    if let Ok(ud) = us_bound.cast::<PyDict>() {
-                        for (k, v) in ud.iter() {
-                            nd.set_item(k, v)?;
-                        }
-                    }
-                    nd.into_any()
-                };
-
-                if new_doc.get_item("_id").is_err() || new_doc.get_item("_id")?.is_none() {
-                    let oid = objectid_cls.call0()?;
-                    new_doc.set_item("_id", oid)?;
-                }
-                coll_py
-                    .bind(py)
-                    .borrow()
-                    .insert_one(py, new_doc.cast::<PyDict>()?, false)?;
-                doc = if new_flag {
-                    new_doc
-                } else {
-                    py.None().into_bound(py)
-                };
-            } else {
-                doc = py.None().into_bound(py);
-            }
+            let sort = sort_spec
+                .as_ref()
+                .filter(|value| !value.is_none())
+                .map(|value| value.cast::<PyDict>())
+                .transpose()?;
+            let projection = fields
+                .as_ref()
+                .filter(|value| !value.is_none())
+                .map(|value| value.cast::<PyDict>())
+                .transpose()?;
+            return Ok(coll_py
+                .bind(py)
+                .borrow()
+                .find_and_modify_wire(
+                    py,
+                    &qd,
+                    us_bound.cast::<PyDict>()?,
+                    upsert,
+                    new_flag,
+                    projection,
+                    sort,
+                    !has_operators,
+                )?
+                .into_any());
         } else {
             let r = make_error(
                 py,

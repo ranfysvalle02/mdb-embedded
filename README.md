@@ -17,21 +17,23 @@
 > coordinated.
 > See [SYNC-NOTES.md](SYNC-NOTES.md).
 >
-> The local `find_one_and_update` API is not PyMongo-compatible: it does not
-> accept `upsert` or `projection`, uses `"before"` / `"after"` strings, and
-> its current implementation does not guarantee atomicity under concurrency.
-> For an atomic ownership-scoped upsert, use PyMongo directly against MongoDB,
-> with a unique document identifier and an ownership predicate. Handle duplicate
-> key errors when an existing identifier belongs to another owner; do not
-> emulate this with separate local reads and writes.
+> Local `find_one_and_update` supports atomic operator upserts, basic find
+> projections, and PyMongo's `ReturnDocument` values (as well as the existing
+> `"before"` / `"after"` strings). It is not supported inside a multi-document
+> transaction. Wire-protocol update and replacement upserts also execute in a
+> single storage transaction. Other PyMongo options and projection expressions
+> are not supported locally. Upsert inserts seed direct equality
+> top-level fields from the filter; complex filter equality extraction is not
+> supported.
 
-For example, against a real MongoDB server:
+For example, using a local store:
 
 ```python
-from pymongo import MongoClient, ReturnDocument
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
+from smongo import MongoClient
 
-coll = MongoClient("mongodb://localhost:27017")["app"]["items"]
+coll = MongoClient("local://./data")["app"]["items"]
 try:
     item = coll.find_one_and_update(
         {"_id": item_id, "owner_id": owner_id},
@@ -617,7 +619,7 @@ coll.delete_one({"x": 2})
 coll.delete_many({"x": {"$lt": 5}})
 coll.count_documents({"x": {"$gte": 1}})
 
-# Find-and-modify (local atomicity limitations apply; see above)
+# Find-and-modify
 coll.find_one_and_update({"x": 1}, {"$set": {"x": 10}}, return_document="after")
 coll.find_one_and_replace({"x": 1}, {"x": 99, "replaced": True})
 coll.find_one_and_delete({"x": 99})

@@ -41,6 +41,35 @@ fn test_insert_many() {
 }
 
 #[test]
+fn test_insert_many_duplicate_id_rolls_back() {
+    let (_temp_dir, collection) = setup_collection();
+    collection
+        .insert_one(doc! { "_id": "owned", "owner": "alice" })
+        .unwrap();
+    let result = collection.insert_many(vec![
+        doc! { "_id": "new" },
+        doc! { "_id": "owned", "owner": "bob" },
+    ]);
+    assert!(matches!(
+        result,
+        Err(CollectionError::UniqueConstraintViolation(_))
+    ));
+    assert!(collection
+        .find_one(doc! { "_id": "new" })
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        collection
+            .find_one(doc! { "_id": "owned" })
+            .unwrap()
+            .unwrap()
+            .get_str("owner")
+            .unwrap(),
+        "alice"
+    );
+}
+
+#[test]
 fn test_find_one() {
     let (_temp_dir, collection) = setup_collection();
     collection
@@ -63,6 +92,139 @@ fn test_find_one_not_found() {
 
     let result = collection.find_one(doc! { "name": "Bob" }).unwrap();
     assert!(result.is_none());
+}
+
+#[test]
+fn test_find_one_and_update_concurrent_sessions() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let temp_dir = TempDir::new().unwrap();
+    let db = Database::open(temp_dir.path().join("testdb")).unwrap();
+    let collections: Vec<_> = (0..8).map(|_| db.collection("test").unwrap()).collect();
+    let barrier = Arc::new(Barrier::new(collections.len()));
+    let threads: Vec<_> = collections
+        .into_iter()
+        .map(|collection| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                (0..10)
+                    .map(|_| {
+                        collection
+                            .find_one_and_update(
+                                doc! { "_id": "counter" },
+                                doc! { "$inc": { "n": 1 } },
+                                UpdateOptions {
+                                    upsert: true,
+                                    internal: false,
+                                },
+                                true,
+                                None,
+                            )
+                            .unwrap()
+                            .unwrap()
+                            .get_i32("n")
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut values: Vec<_> = threads
+        .into_iter()
+        .flat_map(|t| t.join().unwrap())
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, (1..=80).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_find_one_and_update_concurrent_ownership_claims() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let temp_dir = TempDir::new().unwrap();
+    let db = Database::open(temp_dir.path().join("testdb")).unwrap();
+    let collections: Vec<_> = (0..2).map(|_| db.collection("test").unwrap()).collect();
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = collections
+        .into_iter()
+        .zip(["alice", "bob"])
+        .map(|(collection, owner)| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                collection.find_one_and_update(
+                    doc! { "_id": "shared", "owner": owner },
+                    doc! { "$set": { "value": owner } },
+                    UpdateOptions {
+                        upsert: true,
+                        internal: false,
+                    },
+                    true,
+                    None,
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(CollectionError::UniqueConstraintViolation(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        db.collection("test").unwrap().find(doc! {}).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn test_find_one_and_replace_concurrent_ownership_claims() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let temp_dir = TempDir::new().unwrap();
+    let db = Database::open(temp_dir.path().join("testdb")).unwrap();
+    let collections: Vec<_> = (0..2).map(|_| db.collection("test").unwrap()).collect();
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = collections
+        .into_iter()
+        .zip(["alice", "bob"])
+        .map(|(collection, owner)| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                collection.find_one_and_replace_with_options(
+                    doc! { "_id": "shared", "owner": owner },
+                    doc! { "owner": owner },
+                    UpdateOptions {
+                        upsert: true,
+                        internal: false,
+                    },
+                    true,
+                    FindOptions::default(),
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(CollectionError::UniqueConstraintViolation(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        db.collection("test").unwrap().find(doc! {}).unwrap().len(),
+        1
+    );
 }
 
 #[test]

@@ -3,9 +3,11 @@
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from pymongo import MongoClient as PyMongoClient
+from pymongo import ReturnDocument
 from pymongo.errors import (
     ConnectionFailure,
     DuplicateKeyError,
@@ -168,6 +170,108 @@ class TestPymongoFindAndModify:
         coll.insert_one({"name": "test", "v": 1})
         doc = coll.find_one_and_update({"name": "test"}, {"$set": {"v": 42}}, return_document=True)
         assert doc["v"] == 42
+
+    def test_atomic_upsert_and_owner_conflict(self, coll):
+        query = {"_id": "shared", "owner": "alice"}
+        update = {"$inc": {"n": 1}, "$setOnInsert": {"created": True}}
+        assert coll.find_one_and_update(query, update, upsert=True) is None
+        assert coll.find_one_and_update(
+            query,
+            update,
+            upsert=True,
+            projection={"_id": 0, "n": 1, "created": 1},
+            return_document=ReturnDocument.AFTER,
+        ) == {"n": 2, "created": True}
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update(
+                {"_id": "shared", "owner": "bob"}, {"$set": {"n": 99}}, upsert=True
+            )
+        assert coll.find_one({"_id": "shared"})["n"] == 2
+
+    def test_concurrent_atomic_upserts(self, coll):
+        barrier = threading.Barrier(8)
+
+        def increment(_):
+            barrier.wait()
+            return coll.find_one_and_update(
+                {"_id": "counter"},
+                {"$inc": {"n": 1}},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )["n"]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert sorted(pool.map(increment, range(8))) == list(range(1, 9))
+        assert coll.count_documents({}) == 1
+
+    def test_update_one_upsert(self, coll):
+        query = {"_id": "item", "owner": "alice"}
+        update = {"$inc": {"n": 1}, "$setOnInsert": {"created": True}}
+        result = coll.update_one(query, update, upsert=True)
+        assert result.upserted_id == "item"
+        result = coll.update_one(query, update, upsert=True)
+        assert result.matched_count == 1 and result.modified_count == 1
+        assert coll.find_one(query)["n"] == 2
+        with pytest.raises(DuplicateKeyError):
+            coll.update_one({"_id": "item", "owner": "bob"}, update, upsert=True)
+
+    def test_update_many_and_replace_one_upserts(self, coll):
+        created = coll.update_many(
+            {"_id": "many"}, {"$inc": {"n": 1}, "$setOnInsert": {"created": True}}, upsert=True
+        )
+        assert created.upserted_id == "many"
+        assert coll.find_one({"_id": "many"})["created"] is True
+        replaced = coll.replace_one({"_id": "replacement"}, {"value": 1}, upsert=True)
+        assert replaced.upserted_id == "replacement"
+        assert coll.find_one({"_id": "replacement"}) == {"_id": "replacement", "value": 1}
+        assert (
+            coll.replace_one({"_id": "replacement"}, {"value": 1}, upsert=True).modified_count == 0
+        )
+
+    def test_replacement_upserts_preserve_identifier_and_owner(self, coll):
+        assert coll.find_one_and_replace(
+            {"_id": "item", "owner": "alice"},
+            {"owner": "alice", "n": 1},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        ) == {"_id": "item", "owner": "alice", "n": 1}
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_replace(
+                {"_id": "item", "owner": "bob"},
+                {"owner": "bob"},
+                upsert=True,
+            )
+        assert coll.find_one({"_id": "item"})["owner"] == "alice"
+
+    def test_concurrent_replacement_upsert_owner_claim(self, coll):
+        barrier = threading.Barrier(2)
+
+        def claim(owner):
+            barrier.wait()
+            try:
+                return coll.find_one_and_replace(
+                    {"_id": "shared", "owner": owner},
+                    {"owner": owner},
+                    upsert=True,
+                    return_document=ReturnDocument.AFTER,
+                )
+            except DuplicateKeyError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(claim, ["alice", "bob"]))
+        assert sum(result is not None for result in results) == 1
+        assert coll.count_documents({}) == 1
+        assert coll.find_one({"_id": "shared"})["owner"] == next(
+            result["owner"] for result in results if result is not None
+        )
+
+    def test_replacement_unique_index_failure_rolls_back(self, coll):
+        coll.create_index("email", unique=True)
+        coll.insert_many([{"_id": "a", "email": "a"}, {"_id": "b", "email": "b"}])
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_replace({"_id": "a"}, {"email": "b"})
+        assert coll.find_one({"_id": "a"})["email"] == "a"
 
     def test_find_one_and_replace(self, coll):
         coll.insert_one({"name": "old", "val": 1})

@@ -1,6 +1,7 @@
 """Remote-mode branch coverage for smongo.client."""
 
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -118,6 +119,18 @@ def test_remote_collection_delegates(monkeypatch):
     coll.drop_index("idx_1")
     assert coll.list_indexes() == [{"name": "_id_"}]
     assert coll.get_oplog() == []
+
+
+def test_remote_find_one_and_update_forwards_pymongo_options(monkeypatch):
+    monkeypatch.setattr(client_mod, "_PyMongoClient", FakePyMongoClient)
+    coll = MongoClient("mongodb://example")["appdb"]["users"]
+    coll.backend.find_one_and_update = Mock(return_value={"x": 2})
+    assert coll.find_one_and_update(
+        {"x": 1}, {"$set": {"x": 2}}, ["x"], upsert=True, return_document="after"
+    ) == {"x": 2}
+    coll.backend.find_one_and_update.assert_called_once_with(
+        {"x": 1}, {"$set": {"x": 2}}, projection=["x"], upsert=True, return_document=True
+    )
 
 
 def test_remote_get_local_collection_raises(monkeypatch):

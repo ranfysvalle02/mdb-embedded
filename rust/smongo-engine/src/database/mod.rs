@@ -830,6 +830,68 @@ mod tests {
     }
 
     #[test]
+    fn test_new_collection_is_visible_inside_transaction() {
+        let (_temp_dir, db) = setup_database();
+        let session = db.start_session().unwrap();
+        session.begin_transaction().unwrap();
+        let collection = session.collection("new_collection").unwrap();
+        collection
+            .insert_one(doc! { "_id": "x", "value": 1 })
+            .unwrap();
+        assert_eq!(
+            collection
+                .find_one(doc! { "_id": "x" })
+                .unwrap()
+                .unwrap()
+                .get_i32("value")
+                .unwrap(),
+            1
+        );
+        session.commit_transaction().unwrap();
+        assert!(db
+            .collection("new_collection")
+            .unwrap()
+            .find_one(doc! { "_id": "x" })
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn test_transaction_rejects_duplicate_id() {
+        let (_temp_dir, db) = setup_database();
+        let session = db.start_session().unwrap();
+        session.begin_transaction().unwrap();
+        let collection = session.collection("items").unwrap();
+        collection
+            .insert_one(doc! { "_id": "owned", "owner": "alice" })
+            .unwrap();
+        assert!(matches!(
+            collection.insert_one(doc! { "_id": "owned", "owner": "bob" }),
+            Err(CollectionError::UniqueConstraintViolation(_))
+        ));
+        session.commit_transaction().unwrap();
+        assert_eq!(
+            db.collection("items")
+                .unwrap()
+                .find_one(doc! { "_id": "owned" })
+                .unwrap()
+                .unwrap()
+                .get_str("owner")
+                .unwrap(),
+            "alice"
+        );
+    }
+
+    #[test]
+    fn test_dropping_database_with_active_transaction() {
+        let (_temp_dir, db) = setup_database();
+        let session = db.start_session().unwrap();
+        session.begin_transaction().unwrap();
+        drop(db);
+        drop(session);
+    }
+
+    #[test]
     fn test_multi_collection_transaction_rollback() {
         let (_temp_dir, db) = setup_database();
         db.collection("orders").unwrap();

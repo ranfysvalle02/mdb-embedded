@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use redb::{Database, ReadableTable, TableDefinition, TableHandle};
+use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 
 use super::{StorageBackend, StorageCursor, StorageError, StorageResult, StorageSession};
 
@@ -75,6 +75,7 @@ impl StorageBackend for RedbBackend {
             db: self.db.clone(),
             in_transaction: Arc::new(AtomicBool::new(false)),
             pending_writes: Arc::new(Mutex::new(HashMap::new())),
+            write_transaction: Mutex::new(None),
         })
     }
 
@@ -95,6 +96,8 @@ impl StorageBackend for RedbBackend {
 // ---------------------------------------------------------------------------
 
 pub struct RedbSession {
+    // Drop the writer before the last database reference; redb's drop takes a writer lock.
+    write_transaction: Mutex<Option<WriteTransaction>>,
     db: Arc<Database>,
     in_transaction: Arc<AtomicBool>,
     pending_writes: Arc<Mutex<PendingWriteMap>>,
@@ -104,6 +107,13 @@ impl StorageSession for RedbSession {
     type Cursor = RedbCursor;
 
     fn create_table(&self, name: &str) -> StorageResult<()> {
+        let guard = lock_map(&self.write_transaction)?;
+        if let Some(txn) = guard.as_ref() {
+            txn.open_table(table_def(intern_table_name(name)))
+                .map_err(|e| StorageError::Other(e.to_string()))?;
+            return Ok(());
+        }
+        drop(guard);
         let txn = self
             .db
             .begin_write()
@@ -150,26 +160,29 @@ impl StorageSession for RedbSession {
     }
 
     fn begin_transaction(&self) -> StorageResult<()> {
-        self.in_transaction.store(true, Ordering::SeqCst);
+        let mut transaction = lock_map(&self.write_transaction)?;
+        if transaction.is_some() {
+            return Err(StorageError::Other("transaction already active".into()));
+        }
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| StorageError::Other(e.to_string()))?;
         lock_map(&self.pending_writes)?.clear();
+        *transaction = Some(txn);
+        self.in_transaction.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn commit_transaction(&self) -> StorageResult<()> {
+        let txn = lock_map(&self.write_transaction)?
+            .take()
+            .ok_or_else(|| StorageError::Other("no transaction active".into()))?;
         let ops_by_table: PendingWriteMap = {
             let mut buf = lock_map(&self.pending_writes)?;
             std::mem::take(&mut *buf)
         };
         self.in_transaction.store(false, Ordering::SeqCst);
-
-        if ops_by_table.is_empty() {
-            return Ok(());
-        }
-
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|e| StorageError::Other(e.to_string()))?;
 
         for (table, ops) in &ops_by_table {
             let mut t = txn
@@ -197,6 +210,11 @@ impl StorageSession for RedbSession {
     fn rollback_transaction(&self) -> StorageResult<()> {
         lock_map(&self.pending_writes)?.clear();
         self.in_transaction.store(false, Ordering::SeqCst);
+        let txn = lock_map(&self.write_transaction)?
+            .take()
+            .ok_or_else(|| StorageError::Other("no transaction active".into()))?;
+        txn.abort()
+            .map_err(|e| StorageError::Other(e.to_string()))?;
         Ok(())
     }
 
@@ -239,6 +257,7 @@ impl StorageSession for RedbSession {
             db: self.db.clone(),
             in_transaction: Arc::new(AtomicBool::new(false)),
             pending_writes: Arc::new(Mutex::new(HashMap::new())),
+            write_transaction: Mutex::new(None),
         })
     }
 }
@@ -279,21 +298,19 @@ impl RedbCursor {
             .begin_read()
             .map_err(|e| StorageError::Other(e.to_string()))?;
         let static_name = intern_table_name(self.table_name.as_str());
-        let table = match read_txn.open_table(table_def(static_name)) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                self.entries = Some(Vec::new());
-                return Ok(());
-            }
-            Err(e) => return Err(StorageError::Other(e.to_string())),
-        };
         let mut rows = Vec::new();
-        let iter = table
-            .iter()
-            .map_err(|e| StorageError::Other(e.to_string()))?;
-        for item in iter {
-            let (k, v) = item.map_err(|e| StorageError::Other(e.to_string()))?;
-            rows.push((k.value().to_vec(), v.value().to_vec()));
+        match read_txn.open_table(table_def(static_name)) {
+            Ok(table) => {
+                let iter = table
+                    .iter()
+                    .map_err(|e| StorageError::Other(e.to_string()))?;
+                for item in iter {
+                    let (k, v) = item.map_err(|e| StorageError::Other(e.to_string()))?;
+                    rows.push((k.value().to_vec(), v.value().to_vec()));
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(StorageError::Other(e.to_string())),
         }
 
         // During an explicit transaction, mutations are buffered in `pending_writes`
@@ -436,6 +453,25 @@ impl StorageCursor for RedbCursor {
 
     fn search(&mut self) -> StorageResult<()> {
         let key = self.effective_key()?;
+
+        if self.in_transaction.load(Ordering::SeqCst) {
+            let pending = lock_map(&self.pending_writes)?;
+            if let Some(ops) = pending.get(&self.table_name) {
+                for op in ops.iter().rev() {
+                    match op {
+                        PendingWrite::Insert { key: k, value } if *k == key => {
+                            self.current_key = Some(key);
+                            self.current_value = Some(value.clone());
+                            return Ok(());
+                        }
+                        PendingWrite::Remove { key: k } if *k == key => {
+                            return Err(StorageError::NotFound("key not found".into()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         // Point lookup via a read transaction (fast path, no materialization).
         let lookup: Result<(Vec<u8>, Vec<u8>), StorageError> = (|| {

@@ -489,6 +489,39 @@ class TestStubs:
 
 
 class TestFindAndModify:
+    def test_python_fallback_uses_atomic_backend(self, ctx):
+        from smongo.wire.commands.crud import _cmd_find_and_modify, _cmd_update
+
+        update = _cmd_update(
+            ctx,
+            {
+                "update": "fallback",
+                "$db": "testdb",
+                "updates": [
+                    {
+                        "q": {"_id": "item"},
+                        "u": {"$inc": {"n": 1}},
+                        "upsert": True,
+                    }
+                ],
+            },
+            {},
+        )
+        assert update["upserted"] == [{"index": 0, "_id": "item"}]
+        result = _cmd_find_and_modify(
+            ctx,
+            {
+                "findAndModify": "fallback",
+                "$db": "testdb",
+                "query": {"_id": "item"},
+                "update": {"$inc": {"n": 1}},
+                "new": True,
+            },
+            {},
+        )
+        assert result["value"]["n"] == 2
+        assert result["lastErrorObject"]["updatedExisting"] is True
+
     def test_find_and_delete(self, ctx):
         dispatch(ctx, {"insert": "fam", "documents": [{"x": 1}, {"x": 2}], "$db": "testdb"})
         resp = dispatch(
@@ -566,6 +599,23 @@ class TestFindAndModify:
         assert resp["ok"] == 1.0
         assert resp["value"]["val"] == 42
         assert resp["value"]["key"] == "missing"
+
+    def test_operator_upsert_metadata_and_projection(self, ctx):
+        command = {
+            "findAndModify": "fam",
+            "query": {"_id": "item", "owner": "alice"},
+            "update": {"$inc": {"n": 1}, "$setOnInsert": {"created": True}},
+            "upsert": True,
+            "fields": {"_id": 0, "n": 1, "created": 1},
+            "$db": "testdb",
+        }
+        inserted = dispatch(ctx, command)
+        assert inserted["value"] is None
+        assert inserted["lastErrorObject"] == {"n": 1, "updatedExisting": False, "upserted": "item"}
+        command["new"] = True
+        updated = dispatch(ctx, command)
+        assert updated["value"] == {"n": 2, "created": True}
+        assert updated["lastErrorObject"] == {"n": 1, "updatedExisting": True}
 
     def test_find_and_modify_fields_projection(self, ctx):
         dispatch(ctx, {"insert": "fam", "documents": [{"a": 1, "b": 2, "c": 3}], "$db": "testdb"})

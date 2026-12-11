@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Any, cast
 
+from pymongo.errors import DuplicateKeyError as PyMongoDuplicateKeyError
+
 try:
     from pymongo import MongoClient as _PyMongoClient
 except ImportError:
@@ -636,12 +638,40 @@ class Collection:
         return UpdateResult(0, 0)
 
     def find_one_and_update(
-        self, query: Filter, update: UpdateSpec, *, return_document: str = "before"
+        self,
+        query: Filter,
+        update: UpdateSpec,
+        projection: Projection | None = None,
+        *,
+        upsert: bool = False,
+        return_document: bool | str = False,
     ) -> Document | None:
-        """Atomically find a document and apply *update*, returning the pre- or post-image."""
+        """Atomically update or upsert a document, returning its projected pre- or post-image."""
+        if not isinstance(return_document, bool) and return_document not in ("before", "after"):
+            raise ValueError("return_document must be a bool, 'before', or 'after'")
+        after = return_document is True or return_document == "after"
         if self.mode == "remote":
-            return self.backend.find_one_and_update(query, update, return_document=return_document)  # type: ignore[no-any-return]
-        return self.backend.find_one_and_update(query, update, return_document=return_document)  # type: ignore[no-any-return]
+            return cast(
+                Document | None,
+                self.backend.find_one_and_update(
+                    query, update, projection=projection, upsert=upsert, return_document=after
+                ),
+            )
+        if isinstance(projection, list):
+            projection = dict.fromkeys(projection, 1)
+        try:
+            return cast(
+                Document | None,
+                self.backend.find_one_and_update(
+                    query,
+                    update,
+                    projection=projection,
+                    upsert=upsert,
+                    return_document="after" if after else "before",
+                ),
+            )
+        except DuplicateKeyError as exc:
+            raise PyMongoDuplicateKeyError(str(exc)) from exc
 
     def find_one_and_replace(
         self,

@@ -203,6 +203,21 @@ class TestAsyncCollection:
 
         asyncio.run(run())
 
+    def test_find_one_and_update_upsert(self, sync_client):
+        acol = AsyncCollection(sync_client["test"]["async_upsert"])
+
+        async def run():
+            doc = await acol.find_one_and_update(
+                {"_id": "x"},
+                {"$inc": {"n": 1}},
+                projection={"_id": 0, "n": 1},
+                upsert=True,
+                return_document=True,
+            )
+            assert doc == {"n": 1}
+
+        asyncio.run(run())
+
     def test_find_one_and_replace(self, sync_client):
         coll = sync_client["test"]["foar"]
         acol = AsyncCollection(coll)

@@ -91,7 +91,23 @@ def _make_mock_coll(docs=None):
                     modified += 1
                 if not multi:
                     break
+        if not matched and upsert:
+            doc = dict(q)
+            doc.update(u.get("$set", {}))
+            _insert_one(doc)
+            return UpdateResult(0, 0, doc["_id"])
         return UpdateResult(matched, modified)
+
+    def _replace(q, replacement, upsert=False):
+        target = _find_one(q)
+        if target:
+            target.update(replacement)
+            return UpdateResult(1, 1)
+        if upsert:
+            doc = dict(replacement)
+            _insert_one(doc)
+            return UpdateResult(0, 0, doc["_id"])
+        return UpdateResult(0, 0)
 
     def _delete(q, multi=False):
         to_remove = []
@@ -109,6 +125,8 @@ def _make_mock_coll(docs=None):
     coll.find_one = MagicMock(side_effect=_find_one)
     coll.insert_one = MagicMock(side_effect=_insert_one)
     coll.update = MagicMock(side_effect=_update)
+    coll.update_wire = MagicMock(side_effect=_update)
+    coll.replace_one_wire = MagicMock(side_effect=_replace)
     coll.delete = MagicMock(side_effect=_delete)
     coll.count = MagicMock(return_value=len(store))
     coll.count_fast = MagicMock(return_value=len(store))
@@ -384,7 +402,7 @@ class TestCrudKillCursors:
 class TestCrudFindAndModify:
     def test_update_new(self, ctx, monkeypatch):
         mc = _make_mock_coll([{"_id": "1", "x": 1}])
-        mc.find_one_and_update.return_value = {"_id": "1", "x": 1, "y": 99}
+        mc.find_and_modify_wire.return_value = {"ok": 1.0, "value": {"_id": "1", "x": 1, "y": 99}}
         monkeypatch.setattr(ConnectionContext, "get_collection", lambda s, d, c: mc)
         r = _ok(
             _cmd_find_and_modify(
@@ -414,6 +432,7 @@ class TestCrudFindAndModify:
 
     def test_upsert_operator(self, ctx, monkeypatch):
         mc = _make_mock_coll([])
+        mc.find_and_modify_wire.return_value = {"ok": 1.0, "value": {"u": 1, "v": 1}}
         monkeypatch.setattr(ConnectionContext, "get_collection", lambda s, d, c: mc)
         r = _ok(
             _cmd_find_and_modify(
@@ -433,6 +452,7 @@ class TestCrudFindAndModify:
 
     def test_upsert_replacement(self, ctx, monkeypatch):
         mc = _make_mock_coll([])
+        mc.find_and_modify_wire.return_value = {"ok": 1.0, "value": {"v": 1}}
         monkeypatch.setattr(ConnectionContext, "get_collection", lambda s, d, c: mc)
         r = _ok(
             _cmd_find_and_modify(
@@ -457,7 +477,7 @@ class TestCrudFindAndModify:
 
     def test_sort_update(self, ctx, monkeypatch):
         mc = _make_mock_coll([{"_id": "1", "s": 3}, {"_id": "2", "s": 1}])
-        mc.find_one_and_update.return_value = {"_id": "2", "s": 1, "p": True}
+        mc.find_and_modify_wire.return_value = {"ok": 1.0, "value": {"_id": "2", "s": 1, "p": True}}
         monkeypatch.setattr(ConnectionContext, "get_collection", lambda s, d, c: mc)
         r = _ok(
             _cmd_find_and_modify(
@@ -490,6 +510,7 @@ class TestCrudFindAndModify:
 
     def test_no_match(self, ctx, monkeypatch):
         mc = _make_mock_coll([])
+        mc.find_and_modify_wire.return_value = {"ok": 1.0, "value": None}
         monkeypatch.setattr(ConnectionContext, "get_collection", lambda s, d, c: mc)
         r = _ok(
             _cmd_find_and_modify(

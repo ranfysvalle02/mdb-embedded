@@ -218,10 +218,18 @@ class AsyncCollection:
     # -- find_one_and_* ------------------------------------------------
 
     async def find_one_and_update(
-        self, query: Filter, update: UpdateSpec, *, return_document: str = "before"
+        self,
+        query: Filter,
+        update: UpdateSpec,
+        projection: Projection | None = None,
+        *,
+        upsert: bool = False,
+        return_document: bool | str = False,
     ) -> Document | None:
         return await asyncio.to_thread(
-            lambda: self._sync.find_one_and_update(query, update, return_document=return_document)
+            lambda: self._sync.find_one_and_update(
+                query, update, projection, upsert=upsert, return_document=return_document
+            )
         )
 
     async def find_one_and_replace(
