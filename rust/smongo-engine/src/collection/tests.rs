@@ -674,6 +674,39 @@ fn test_unique_constraint_on_existing_duplicates() {
 }
 
 #[test]
+fn test_failed_unique_index_rebuild_preserves_existing_entries() {
+    let (_temp_dir, collection) = setup_collection();
+    collection
+        .create_index(
+            doc! { "key": 1 },
+            Some(IndexOptions {
+                unique: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    collection
+        .insert_one(doc! { "_id": "a", "key": 1 })
+        .unwrap();
+
+    // Simulate a numeric duplicate admitted by an older engine.
+    let mut data = collection.cursor().unwrap();
+    data.set_key_str("b");
+    data.set_value_raw(&serialize_document(&doc! { "_id": "b", "key": 1_i64 }).unwrap());
+    data.insert().unwrap();
+
+    assert!(matches!(
+        collection.rebuild_all_indexes(),
+        Err(CollectionError::UniqueConstraintViolation(_))
+    ));
+    let table = format!("{}.idx_key_1", collection.collection_name);
+    let mut index = collection.session.open_cursor(&table).unwrap();
+    index.set_key_raw(&[0, 0, 0, 1, b'a']);
+    index.search().unwrap();
+    assert_eq!(index.get_value_str().unwrap(), "a");
+}
+
+#[test]
 fn test_unique_constraint_on_update() {
     let (_temp_dir, collection) = setup_collection();
 

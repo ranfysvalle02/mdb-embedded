@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from bson.int64 import Int64
 from pymongo import MongoClient as PyMongoClient
 from pymongo import ReturnDocument
 from pymongo.errors import (
@@ -166,6 +167,46 @@ class TestPymongoFindAdvanced:
 
 
 class TestPymongoFindAndModify:
+    def test_unique_index_numeric_equivalence_on_upsert(self, coll):
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "first", "key": 1})
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update({"_id": "second"}, {"$set": {"key": Int64(1)}}, upsert=True)
+        assert coll.find_one({"_id": "second"}) is None
+
+    def test_unique_index_storage_collision_preserves_entries(self, coll):
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "c", "key": "ab"})
+        coll.find_one_and_update({"_id": "bc", "key": "a"}, {"$set": {"value": 1}}, upsert=True)
+        assert list(coll.find({"key": "ab"})) == [{"_id": "c", "key": "ab"}]
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+        with pytest.raises(DuplicateKeyError):
+            coll.insert_one({"_id": "duplicate", "key": "a"})
+        coll.delete_one({"_id": "c"})
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+
+    @pytest.mark.parametrize("ids", [("longer", "long"), ("long", "longer"), ("value", "")])
+    def test_unique_index_upsert_distinct_prefix_ids(self, coll, ids):
+        coll.create_index("_id", unique=True)
+        for item_id in ids:
+            assert (
+                coll.find_one_and_update(
+                    {"_id": item_id, "owner": "alice"},
+                    {"$set": {"value": item_id}},
+                    upsert=True,
+                    return_document=ReturnDocument.AFTER,
+                )["_id"]
+                == item_id
+            )
+        for item_id in ids:
+            with pytest.raises(DuplicateKeyError):
+                coll.find_one_and_update(
+                    {"_id": item_id, "owner": "bob"},
+                    {"$set": {"value": "changed"}},
+                    upsert=True,
+                )
+        assert {doc["_id"] for doc in coll.find({})} == set(ids)
+
     def test_find_one_and_update(self, coll):
         coll.insert_one({"name": "test", "v": 1})
         doc = coll.find_one_and_update({"name": "test"}, {"$set": {"v": 42}}, return_document=True)

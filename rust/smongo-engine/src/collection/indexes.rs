@@ -259,21 +259,14 @@ impl<S: StorageSession> Collection<S> {
     fn clear_index_table(&self, index_name: &str) -> CollectionResult<()> {
         let index_table_name = format!("{}.idx_{}", self.collection_name, index_name);
         let mut index_cursor = self.session.open_cursor(&index_table_name)?;
-        index_cursor.set_key_raw(&[]);
         let mut keys: Vec<Vec<u8>> = Vec::new();
-        if index_cursor.search().is_ok() {
-            loop {
-                keys.push(index_cursor.get_key_raw()?);
-                if index_cursor.next().is_err() {
-                    break;
-                }
-            }
+        while Self::advance_index_cursor(&mut index_cursor)? {
+            keys.push(index_cursor.get_key_raw()?);
         }
         for k in keys {
             index_cursor.set_key_raw(&k);
-            if index_cursor.search().is_ok() {
-                index_cursor.remove()?;
-            }
+            index_cursor.search()?;
+            index_cursor.remove()?;
         }
         Ok(())
     }
@@ -282,42 +275,220 @@ impl<S: StorageSession> Collection<S> {
     ///
     /// Returns the number of secondary indexes rebuilt.
     pub fn rebuild_all_indexes(&self) -> CollectionResult<i64> {
-        let indexes = self.list_indexes()?;
-        let mut n: i64 = 0;
-        for spec in indexes {
-            if spec.name == "_id_" {
-                continue;
+        self.with_batched_write(|col| {
+            let indexes = col.list_indexes()?;
+            let mut n: i64 = 0;
+            for spec in indexes {
+                if spec.name == "_id_" {
+                    continue;
+                }
+                col.clear_index_table(&spec.name)?;
+                col.rebuild_index(&spec.name, &spec.keys, &spec.options)?;
+                n += 1;
             }
-            self.clear_index_table(&spec.name)?;
-            self.rebuild_index(&spec.name, &spec.keys, &spec.options)?;
-            n += 1;
-        }
-        Ok(n)
+            Ok(n)
+        })
     }
 
     // ============================================================
     // INTERNAL INDEX MAINTENANCE
     // ============================================================
 
-    /// Check whether any entry in the index B-tree has `prefix` as a key prefix.
-    ///
-    /// Uses `search_near` to jump close to `prefix` in the sorted key space,
-    /// then checks whether the landing position (or its immediate successor)
-    /// starts with `prefix`.
-    pub(super) fn index_has_prefix<C: StorageCursor>(
+    fn advance_index_cursor<C: StorageCursor>(cursor: &mut C) -> CollectionResult<bool> {
+        match cursor.next() {
+            Ok(()) => Ok(true),
+            Err(crate::storage::StorageError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Check candidate entries against their documents, including collision slots.
+    pub(super) fn index_has_key<C: StorageCursor>(
         cursor: &mut C,
+        data_cursor: &mut C,
         prefix: &[u8],
+        document: &Document,
+        keys: &Document,
+        collation: Option<&crate::collation::Collation>,
     ) -> CollectionResult<bool> {
-        cursor.set_key_raw(prefix);
-        match cursor.search_near() {
-            Ok(exact) => {
-                if exact < 0 && cursor.next().is_err() {
-                    return Ok(false);
-                }
-                let found = cursor.get_key_raw()?;
-                Ok(found.starts_with(prefix))
+        let scan_all = keys.keys().any(|field| {
+            matches!(
+                crate::paths::get_value(document, field),
+                Some(Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_))
+            )
+        });
+        if scan_all {
+            match cursor.next() {
+                Ok(()) => {}
+                Err(crate::storage::StorageError::NotFound(_)) => return Ok(false),
+                Err(err) => return Err(err.into()),
             }
-            Err(_) => Ok(false),
+        } else {
+            cursor.set_key_raw(prefix);
+            match cursor.search_near() {
+                Ok(exact) if exact < 0 => match cursor.next() {
+                    Ok(()) => {}
+                    Err(crate::storage::StorageError::NotFound(_)) => return Ok(false),
+                    Err(err) => return Err(err.into()),
+                },
+                Ok(_) => {}
+                Err(crate::storage::StorageError::NotFound(_)) => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        loop {
+            let found = cursor.get_key_raw()?;
+            if !scan_all && !found.starts_with(prefix) {
+                return Ok(false);
+            }
+            let id = cursor.get_value_str()?;
+            data_cursor.set_key_str(&id);
+            data_cursor.search()?;
+            let doc = deserialize_document(&data_cursor.get_value_raw()?)?;
+            if (scan_all || extract_index_key_with_collation(&doc, keys, collation) == prefix)
+                && Self::index_values_equal(&doc, document, keys, collation)
+            {
+                return Ok(true);
+            }
+            match cursor.next() {
+                Ok(()) => {}
+                Err(crate::storage::StorageError::NotFound(_)) => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn index_values_equal(
+        left: &Document,
+        right: &Document,
+        keys: &Document,
+        collation: Option<&crate::collation::Collation>,
+    ) -> bool {
+        fn integer_double_equal(integer: i64, double: f64) -> bool {
+            double.is_finite()
+                && double.fract() == 0.0
+                && double >= i64::MIN as f64
+                && double < -(i64::MIN as f64)
+                && double as i64 == integer
+        }
+
+        keys.keys().all(|field| {
+            let a = crate::paths::get_value(left, field);
+            let b = crate::paths::get_value(right, field);
+            match (a, b) {
+                (Some(Bson::String(a)), Some(Bson::String(b))) => match collation {
+                    Some(c) => c.index_key_bytes(a) == c.index_key_bytes(b),
+                    None => a == b,
+                },
+                (Some(Bson::Int32(a)), Some(Bson::Int64(b)))
+                | (Some(Bson::Int64(b)), Some(Bson::Int32(a))) => i64::from(*a) == *b,
+                (Some(Bson::Int32(a)), Some(Bson::Double(b)))
+                | (Some(Bson::Double(b)), Some(Bson::Int32(a))) => {
+                    integer_double_equal(i64::from(*a), *b)
+                }
+                (Some(Bson::Int64(a)), Some(Bson::Double(b)))
+                | (Some(Bson::Double(b)), Some(Bson::Int64(a))) => integer_double_equal(*a, *b),
+                (Some(Bson::Double(a)), Some(Bson::Double(b))) if a.is_nan() && b.is_nan() => true,
+                _ => a == b,
+            }
+        })
+    }
+
+    fn unique_rebuild_key(
+        document: &Document,
+        keys: &Document,
+        collation: Option<&crate::collation::Collation>,
+    ) -> CollectionResult<Vec<u8>> {
+        let mut fields = Vec::with_capacity(keys.len());
+        for field in keys.keys() {
+            let mut item = Document::new();
+            if let Some(value) = crate::paths::get_value(document, field) {
+                let normalized = match value {
+                    Bson::Int32(n) => Bson::Int64(i64::from(*n)),
+                    Bson::Double(n)
+                        if n.is_finite()
+                            && n.fract() == 0.0
+                            && *n >= i64::MIN as f64
+                            && *n < -(i64::MIN as f64) =>
+                    {
+                        Bson::Int64(*n as i64)
+                    }
+                    Bson::Double(n) if n.is_nan() => Bson::Double(f64::NAN),
+                    Bson::String(s) => match collation {
+                        Some(c) => Bson::Binary(bson::Binary {
+                            subtype: bson::spec::BinarySubtype::Generic,
+                            bytes: c.index_key_bytes(s),
+                        }),
+                        None => value.clone(),
+                    },
+                    _ => value.clone(),
+                };
+                item.insert("value", normalized);
+            }
+            fields.push(Bson::Document(item));
+        }
+        let mut key = Document::new();
+        key.insert("fields", fields);
+        bson::to_vec(&key)
+            .map_err(|e| CollectionError::Other(format!("Failed to encode unique index key: {e}")))
+    }
+
+    /// Keep legacy keys where possible; append zero bytes when a slot is occupied.
+    pub(super) fn insert_index_entry<C: StorageCursor>(
+        cursor: &mut C,
+        index_key: &[u8],
+        id: &str,
+    ) -> CollectionResult<()> {
+        let mut key = index_key.to_vec();
+        key.extend_from_slice(id.as_bytes());
+        loop {
+            cursor.set_key_raw(&key);
+            match cursor.search() {
+                Ok(()) if cursor.get_value_str()? != id => key.push(0),
+                Ok(()) | Err(crate::storage::StorageError::NotFound(_)) => {
+                    cursor.set_key_raw(&key);
+                    cursor.set_value_str(id);
+                    cursor.insert()?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    pub(super) fn remove_index_entry<C: StorageCursor>(
+        cursor: &mut C,
+        index_key: &[u8],
+        id: &str,
+    ) -> CollectionResult<()> {
+        let mut key = index_key.to_vec();
+        key.extend_from_slice(id.as_bytes());
+        cursor.set_key_raw(&key);
+        match cursor.search_near() {
+            Ok(exact) if exact < 0 => match cursor.next() {
+                Ok(()) => {}
+                Err(crate::storage::StorageError::NotFound(_)) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            },
+            Ok(_) => {}
+            Err(crate::storage::StorageError::NotFound(_)) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+        loop {
+            let found = cursor.get_key_raw()?;
+            if !found.starts_with(&key) {
+                return Ok(());
+            }
+            if cursor.get_value_str()? == id {
+                cursor.set_key_raw(&found);
+                cursor.remove()?;
+                return Ok(());
+            }
+            match cursor.next() {
+                Ok(()) => {}
+                Err(crate::storage::StorageError::NotFound(_)) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
         }
     }
 
@@ -332,18 +503,21 @@ impl<S: StorageSession> Collection<S> {
         let mut index_cursor = self.session.open_cursor(&index_table_name)?;
         let mut data_cursor = self.cursor()?;
 
-        if data_cursor.next().is_err() {
+        if !Self::advance_index_cursor(&mut data_cursor)? {
             return Ok(());
         }
 
-        // For unique indexes, check duplicates in memory to avoid O(n^2)
-        // search_near calls during the batched transaction.
-        let mut seen_keys: Option<std::collections::HashSet<Vec<u8>>> = if options.unique {
-            Some(std::collections::HashSet::new())
-        } else {
-            None
-        };
+        let mut seen_keys: Option<std::collections::HashMap<Vec<u8>, Vec<Document>>> =
+            if options.unique {
+                Some(std::collections::HashMap::new())
+            } else {
+                None
+            };
 
+        let collation = options
+            .collation
+            .as_ref()
+            .map(crate::collation::Collation::from_doc);
         loop {
             let doc_bytes = data_cursor.get_value_raw()?;
             let doc = deserialize_document(&doc_bytes)?;
@@ -351,7 +525,7 @@ impl<S: StorageSession> Collection<S> {
 
             if let Some(ref pfe) = options.partial_filter_expression {
                 if !pfe.is_empty() && !crate::query::eval_query(&doc, pfe).unwrap_or(false) {
-                    if data_cursor.next().is_err() {
+                    if !Self::advance_index_cursor(&mut data_cursor)? {
                         break;
                     }
                     continue;
@@ -361,7 +535,7 @@ impl<S: StorageSession> Collection<S> {
             if is_2dsphere_keys(keys) {
                 #[cfg(target_arch = "wasm32")]
                 {
-                    if data_cursor.next().is_err() {
+                    if !Self::advance_index_cursor(&mut data_cursor)? {
                         break;
                     }
                     continue;
@@ -370,7 +544,7 @@ impl<S: StorageSession> Collection<S> {
                 {
                     let Some(combined_key) = twodsphere_index_key(&doc, keys) else {
                         if options.sparse {
-                            if data_cursor.next().is_err() {
+                            if !Self::advance_index_cursor(&mut data_cursor)? {
                                 break;
                             }
                             continue;
@@ -384,33 +558,33 @@ impl<S: StorageSession> Collection<S> {
                     index_cursor.set_key_raw(&combined_key);
                     index_cursor.set_value_str(&id_str);
                     index_cursor.insert()?;
-                    if data_cursor.next().is_err() {
+                    if !Self::advance_index_cursor(&mut data_cursor)? {
                         break;
                     }
                     continue;
                 }
             }
 
-            let index_key_bytes = extract_index_key(&doc, keys);
+            let index_key_bytes = extract_index_key_with_collation(&doc, keys, collation.as_ref());
 
             if let Some(ref mut seen) = seen_keys {
-                if !seen.insert(index_key_bytes.clone()) {
+                let unique_key = Self::unique_rebuild_key(&doc, keys, collation.as_ref())?;
+                let documents = seen.entry(unique_key).or_default();
+                if documents.iter().any(|existing| {
+                    Self::index_values_equal(existing, &doc, keys, collation.as_ref())
+                }) {
                     let field_names: Vec<&str> = keys.keys().map(|s| s.as_str()).collect();
                     return Err(CollectionError::UniqueConstraintViolation(format!(
                         "Duplicate key for index on fields: {}",
                         field_names.join(", ")
                     )));
                 }
+                documents.push(doc.clone());
             }
 
-            let mut combined_key = index_key_bytes;
-            combined_key.extend_from_slice(id_str.as_bytes());
+            Self::insert_index_entry(&mut index_cursor, &index_key_bytes, &id_str)?;
 
-            index_cursor.set_key_raw(&combined_key);
-            index_cursor.set_value_str(&id_str);
-            index_cursor.insert()?;
-
-            if data_cursor.next().is_err() {
+            if !Self::advance_index_cursor(&mut data_cursor)? {
                 break;
             }
         }
@@ -481,7 +655,14 @@ impl<S: StorageSession> Collection<S> {
                     extract_index_key_with_collation(doc, &index_spec.keys, collation.as_ref());
 
                 if index_spec.options.unique
-                    && Self::index_has_prefix(&mut index_cursor, &index_key_bytes)?
+                    && Self::index_has_key(
+                        &mut index_cursor,
+                        &mut self.cursor()?,
+                        &index_key_bytes,
+                        doc,
+                        &index_spec.keys,
+                        collation.as_ref(),
+                    )?
                 {
                     let field_names: Vec<&str> =
                         index_spec.keys.keys().map(|s| s.as_str()).collect();
@@ -492,11 +673,7 @@ impl<S: StorageSession> Collection<S> {
                     )));
                 }
 
-                let mut combined_key = index_key_bytes;
-                combined_key.extend_from_slice(id_str.as_bytes());
-                index_cursor.set_key_raw(&combined_key);
-                index_cursor.set_value_str(id_str);
-                index_cursor.insert()?;
+                Self::insert_index_entry(&mut index_cursor, &index_key_bytes, id_str)?;
             }
             IndexType::Text => {
                 let table = format!("{}.ftx_{}", self.collection_name, index_spec.name);
@@ -591,12 +768,7 @@ impl<S: StorageSession> Collection<S> {
                     .map(crate::collation::Collation::from_doc);
                 let index_key_bytes =
                     extract_index_key_with_collation(doc, &index_spec.keys, collation.as_ref());
-                let mut combined_key = index_key_bytes;
-                combined_key.extend_from_slice(id_str.as_bytes());
-                cursor.set_key_raw(&combined_key);
-                if cursor.search().is_ok() {
-                    cursor.remove()?;
-                }
+                Self::remove_index_entry(&mut cursor, &index_key_bytes, id_str)?;
             }
             IndexType::Text => {
                 let table = format!("{}.ftx_{}", self.collection_name, index_spec.name);
@@ -668,7 +840,16 @@ impl<S: StorageSession> Collection<S> {
                     extract_index_key_with_collation(old_doc, &index_spec.keys, collation.as_ref());
                 let new_key =
                     extract_index_key_with_collation(new_doc, &index_spec.keys, collation.as_ref());
-                if old_key == new_key && old_id_str == new_id_str {
+                if old_key == new_key
+                    && old_id_str == new_id_str
+                    && (!index_spec.options.unique
+                        || Self::index_values_equal(
+                            old_doc,
+                            new_doc,
+                            &index_spec.keys,
+                            collation.as_ref(),
+                        ))
+                {
                     continue;
                 }
             }

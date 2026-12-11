@@ -1,9 +1,13 @@
 """Tests for smongo.client facade API."""
 
+import gc
+
 import pytest
+from bson.int64 import Int64
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+from smongo._smongo_core import DuplicateKeyError as NativeDuplicateKeyError
 from smongo.aggregation import Cursor
 from smongo.client import Collection, Database, MongoClient
 
@@ -67,6 +71,176 @@ class TestDatabase:
 
 
 class TestCollectionFacade:
+    @pytest.mark.parametrize("ids", [("longer", "long"), ("long", "longer"), ("value", "")])
+    @pytest.mark.parametrize("index_after_insert", [False, True])
+    def test_upsert_unique_index_distinct_prefix_ids(self, tmp_path, ids, index_after_insert):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        if not index_after_insert:
+            coll.create_index("_id", unique=True)
+
+        def upsert(item_id):
+            return coll.find_one_and_update(
+                {"_id": item_id, "owner": "alice"},
+                {"$set": {"value": item_id}},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+
+        assert upsert(ids[0])["_id"] == ids[0]
+        if index_after_insert:
+            coll.create_index("_id", unique=True)
+        assert upsert(ids[1])["_id"] == ids[1]
+        for item_id in ids:
+            assert upsert(item_id)["owner"] == "alice"
+            with pytest.raises(DuplicateKeyError):
+                coll.find_one_and_update(
+                    {"_id": item_id, "owner": "bob"},
+                    {"$set": {"value": "changed"}},
+                    upsert=True,
+                )
+        assert {doc["_id"] for doc in coll.find({})} == set(ids)
+        client.close()
+        del coll, client
+        gc.collect()
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        assert upsert(ids[1])["_id"] == ids[1]
+        assert {doc["_id"] for doc in coll.find({})} == set(ids)
+        client.close()
+
+    @pytest.mark.parametrize("operation", ["insert", "upsert", "build"])
+    @pytest.mark.parametrize("unique", [False, True])
+    def test_index_storage_collision_preserves_entries(self, tmp_path, operation, unique):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        if operation != "build":
+            coll.create_index("key", unique=unique)
+        coll.insert_one({"_id": "c", "key": "ab"})
+        if operation == "upsert":
+            coll.find_one_and_update({"_id": "bc", "key": "a"}, {"$set": {"value": 1}}, upsert=True)
+        else:
+            coll.insert_one({"_id": "bc", "key": "a"})
+        if operation == "build":
+            coll.create_index("key", unique=unique)
+        assert list(coll.find({"key": "ab"})) == [{"_id": "c", "key": "ab"}]
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+        if unique:
+            for key in ("a", "ab"):
+                with pytest.raises(DuplicateKeyError):
+                    coll.find_one_and_update(
+                        {"_id": "duplicate", "key": key}, {"$set": {"value": 1}}, upsert=True
+                    )
+
+        assert coll.backend.rebuild_all_indexes() == 1
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+        assert [doc["_id"] for doc in coll.find({"key": "ab"})] == ["c"]
+
+        client.close()
+        del coll, client
+        gc.collect()
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+        assert [doc["_id"] for doc in coll.find({"key": "ab"})] == ["c"]
+        coll.delete_one({"_id": "c"})
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+        coll.delete_one({"_id": "bc"})
+        assert list(coll.find({"key": "a"})) == []
+        client.close()
+
+    def test_collision_slot_survives_deleting_and_reusing_original_slot(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "c", "key": "ab"})
+        coll.insert_one({"_id": "bc", "key": "a"})
+        coll.delete_one({"_id": "c"})
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update(
+                {"_id": "other", "key": "a"}, {"$set": {"value": 1}}, upsert=True
+            )
+        coll.insert_one({"_id": "c", "key": "ab"})
+        coll.delete_one({"_id": "bc"})
+        assert [doc["_id"] for doc in coll.find({"key": "ab"})] == ["c"]
+        assert list(coll.find({"key": "a"})) == []
+        client.close()
+
+    @pytest.mark.parametrize("values", [(None, False), (0, "\0\0\0\0")])
+    @pytest.mark.parametrize("index_after_insert", [False, True])
+    def test_unique_index_distinguishes_colliding_bson_values(
+        self, tmp_path, values, index_after_insert
+    ):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        if not index_after_insert:
+            coll.create_index("key", unique=True)
+        for i, value in enumerate(values):
+            coll.find_one_and_update({"_id": str(i)}, {"$set": {"key": value}}, upsert=True)
+        if index_after_insert:
+            coll.create_index("key", unique=True)
+        for i, value in enumerate(values):
+            assert [doc["_id"] for doc in coll.find({"key": value})] == [str(i)]
+            with pytest.raises(DuplicateKeyError):
+                coll.find_one_and_update(
+                    {"_id": "duplicate"}, {"$set": {"key": value}}, upsert=True
+                )
+        assert coll.backend.rebuild_all_indexes() == 1
+        for i, value in enumerate(values):
+            assert [doc["_id"] for doc in coll.find({"key": value})] == [str(i)]
+        client.close()
+
+    @pytest.mark.parametrize("values", [(1, Int64(1)), (Int64(0), 0.0), (0.0, -0.0)])
+    def test_unique_index_rejects_equivalent_numeric_encodings(self, tmp_path, values):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "first", "key": values[0]})
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update({"_id": "second"}, {"$set": {"key": values[1]}}, upsert=True)
+        client.close()
+
+    def test_unique_index_build_rejects_equivalent_numeric_encodings(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.insert_one({"_id": "first", "key": 1})
+        coll.insert_one({"_id": "second", "key": Int64(1)})
+        with pytest.raises(NativeDuplicateKeyError):
+            coll.create_index("key", unique=True)
+        client.close()
+
+    def test_unique_index_distinguishes_large_integer_from_rounded_double(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "integer", "key": Int64(9007199254740993)})
+        coll.insert_one({"_id": "double", "key": 9007199254740992.0})
+        assert coll.find_one({"_id": "integer"}) is not None
+        assert coll.find_one({"_id": "double"}) is not None
+        assert coll.backend.rebuild_all_indexes() == 1
+        client.close()
+
+    def test_unique_index_build_applies_collation(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.insert_one({"_id": "first", "key": "Example"})
+        coll.insert_one({"_id": "second", "key": "example"})
+        with pytest.raises(NativeDuplicateKeyError):
+            coll.create_index("key", unique=True, collation={"locale": "en", "strength": 2})
+        client.close()
+
+    def test_unique_update_checks_colliding_value_encodings(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "null", "key": None})
+        coll.insert_one({"_id": "false", "key": False})
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update({"_id": "null"}, {"$set": {"key": False}})
+        assert coll.find_one({"_id": "null"})["key"] is None
+        assert coll.find_one({"_id": "false"})["key"] is False
+        client.close()
+
     def test_insert_and_find(self, tmp_path):
         client = MongoClient(f"local://{tmp_path}/redb")
         coll = client["mydb"]["users"]

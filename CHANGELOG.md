@@ -7,6 +7,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- Unique-index checks no longer mistake a longer encoded key for a duplicate
+  of its prefix. B-tree entries with colliding key/ID concatenations now retain
+  both documents, including across updates, deletes, and index rebuilds.
+- Unique indexes distinguish BSON values that share encoded bytes, and reject
+  equivalent int32, int64, and double values during writes and index builds.
+
+### Known limitations
+
+- Existing indexes that lost entries before this fix need to be rebuilt.
+- Unique-index checks involving numeric fields scan the index. Decimal128
+  numeric equivalence is not yet enforced across BSON numeric types.
+
 ## [2.0.1] — 2026-12-10
 
 ### Fixed

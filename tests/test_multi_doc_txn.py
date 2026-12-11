@@ -68,6 +68,17 @@ class TestTransactionSession:
 
 
 class TestAtomicity:
+    def test_index_storage_collision_with_pending_writes(self, client, db):
+        coll = db.collection("collision")
+        coll.create_index("key", unique=True)
+        txn = TransactionSession(client)
+        txn.activate()
+        coll.insert_one({"_id": "c", "key": "ab"})
+        coll.insert_one({"_id": "bc", "key": "a"})
+        txn.commit()
+        assert [doc["_id"] for doc in coll.find({"key": "ab"})] == ["c"]
+        assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+
     def test_abort_multi_collection_insert(self, client, db):
         """Start txn, insert into 2 collections, abort -> both empty."""
         coll_a = db.collection("atom_a")

@@ -66,7 +66,14 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                 let key_bytes =
                     extract_index_key_with_collation(doc, &spec.keys, collation.as_ref());
                 if spec.options.unique
-                    && Collection::<S>::index_has_prefix(&mut idx_cursor, &key_bytes)?
+                    && Collection::<S>::index_has_key(
+                        &mut idx_cursor,
+                        &mut self.cursor()?,
+                        &key_bytes,
+                        doc,
+                        &spec.keys,
+                        collation.as_ref(),
+                    )?
                 {
                     let fields: Vec<&str> = spec.keys.keys().map(|s| s.as_str()).collect();
                     return Err(CollectionError::UniqueConstraintViolation(format!(
@@ -75,11 +82,7 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                         fields.join(", ")
                     )));
                 }
-                let mut combined = key_bytes;
-                combined.extend_from_slice(id_str.as_bytes());
-                idx_cursor.set_key_raw(&combined);
-                idx_cursor.set_value_str(&id_str);
-                idx_cursor.insert()?;
+                Collection::<S>::insert_index_entry(&mut idx_cursor, &key_bytes, &id_str)?;
             }
         }
         Ok(())
@@ -99,12 +102,7 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                     .map(crate::collation::Collation::from_doc);
                 let key_bytes =
                     extract_index_key_with_collation(doc, &spec.keys, collation.as_ref());
-                let mut combined = key_bytes;
-                combined.extend_from_slice(id_str.as_bytes());
-                idx_cursor.set_key_raw(&combined);
-                if idx_cursor.search().is_ok() {
-                    idx_cursor.remove()?;
-                }
+                Collection::<S>::remove_index_entry(&mut idx_cursor, &key_bytes, &id_str)?;
             }
         }
         Ok(())
