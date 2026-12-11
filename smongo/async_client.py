@@ -246,8 +246,10 @@ class AsyncCollection:
             )
         )
 
-    async def find_one_and_delete(self, query: Filter) -> Document | None:
-        return await asyncio.to_thread(self._sync.find_one_and_delete, query)
+    async def find_one_and_delete(
+        self, query: Filter, projection: Projection | None = None
+    ) -> Document | None:
+        return await asyncio.to_thread(self._sync.find_one_and_delete, query, projection)
 
     # -- bulk_write ----------------------------------------------------
 

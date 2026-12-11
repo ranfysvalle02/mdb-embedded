@@ -1,4 +1,4 @@
-use bson::Document;
+use bson::{Bson, Document};
 
 use super::{
     deserialize_document, ensure_id, extract_id_string, serialize_document, Collection,
@@ -21,6 +21,122 @@ pub struct CollectionView<'a, S: StorageSession = DefaultSession> {
 }
 
 impl<'a, S: StorageSession> CollectionView<'a, S> {
+    pub fn find_one_and_update(
+        &self,
+        filter: Document,
+        update: Document,
+        upsert: bool,
+        return_after: bool,
+        projection: Option<Document>,
+    ) -> CollectionResult<Option<Document>> {
+        if let Some(ref projection) = projection {
+            super::crud::project_find(Vec::new(), projection)?;
+        }
+        self.session.with_savepoint(|| {
+            let before = self.find_one(filter.clone())?;
+            let image = if let Some(before) = before {
+                let id = before
+                    .get("_id")
+                    .cloned()
+                    .ok_or(CollectionError::MissingIdError)?;
+                let id_filter = bson::doc! { "_id": id };
+                self.update_one(id_filter.clone(), update)?;
+                if return_after {
+                    self.find_one(id_filter)?
+                } else {
+                    Some(before)
+                }
+            } else if upsert {
+                let doc = super::crud::build_upsert_document(&filter, &update)?;
+                self.insert_one(doc.clone())?;
+                return_after.then_some(doc)
+            } else {
+                None
+            };
+            match (image, projection) {
+                (Some(doc), Some(projection)) => {
+                    super::crud::project_find(vec![doc], &projection).map(|mut docs| docs.pop())
+                }
+                (image, _) => Ok(image),
+            }
+        })
+    }
+
+    pub fn find_one_and_replace(
+        &self,
+        filter: Document,
+        mut replacement: Document,
+        upsert: bool,
+        return_after: bool,
+    ) -> CollectionResult<Option<Document>> {
+        if replacement.keys().any(|key| key.starts_with('$')) {
+            return Err(CollectionError::UpdateError(
+                "replacement cannot contain update operators".into(),
+            ));
+        }
+        self.session.with_savepoint(|| {
+            let before = self.find_one(filter.clone())?;
+            let existing_id = before.as_ref().and_then(|doc| doc.get("_id").cloned());
+            let filter_id = super::extract_equality_fields(&filter).get("_id").cloned();
+            if let Some(id) = existing_id.as_ref().or(filter_id.as_ref()) {
+                if replacement
+                    .get("_id")
+                    .is_some_and(|replacement_id| replacement_id != id)
+                {
+                    return Err(CollectionError::UpdateError(
+                        "cannot modify immutable field _id".into(),
+                    ));
+                }
+                replacement.insert("_id", id.clone());
+            }
+            if let Some(before) = before {
+                let id = existing_id.ok_or(CollectionError::MissingIdError)?;
+                self.delete_one(bson::doc! { "_id": id })?;
+                self.insert_one(replacement.clone())?;
+                Ok(Some(if return_after { replacement } else { before }))
+            } else if upsert {
+                ensure_id(&mut replacement);
+                self.insert_one(replacement.clone())?;
+                Ok(return_after.then_some(replacement))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    pub fn find_one_and_delete(
+        &self,
+        filter: Document,
+        projection: Option<Document>,
+        sort: Option<Document>,
+    ) -> CollectionResult<Option<Document>> {
+        if let Some(ref projection) = projection {
+            super::crud::project_find(Vec::new(), projection)?;
+        }
+        let doc = if let Some(sort) = sort {
+            let docs = self.find(filter)?;
+            crate::aggregation::stages::stage_sort(docs, &Bson::Document(sort))
+                .map_err(|e| CollectionError::Other(e.to_string()))?
+                .into_iter()
+                .next()
+        } else {
+            self.find_one(filter)?
+        };
+        let Some(doc) = doc else {
+            return Ok(None);
+        };
+        let id = doc
+            .get("_id")
+            .cloned()
+            .ok_or(CollectionError::MissingIdError)?;
+        let result = match projection {
+            Some(projection) => super::crud::project_find(vec![doc], &projection)?.pop(),
+            None => Some(doc),
+        };
+        self.delete_one(bson::doc! { "_id": id })?;
+        Ok(result)
+    }
+
     /// Create a view backed by the given session.
     pub fn new(session: &'a S, _name: &str, table_uri: &str) -> CollectionResult<Self> {
         session.create_table(table_uri)?;
@@ -39,10 +155,11 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
         let meta_table = format!("{}.indexes_metadata", self.collection_name);
         let mut meta_cursor = match self.session.open_cursor(&meta_table) {
             Ok(c) => c,
-            Err(_) => return Ok(vec![]),
+            Err(crate::storage::StorageError::NotFound(_)) => return Ok(vec![]),
+            Err(err) => return Err(err.into()),
         };
         let mut indexes = Vec::new();
-        while meta_cursor.next().is_ok() {
+        while Collection::<S>::advance_index_cursor(&mut meta_cursor)? {
             let bytes = meta_cursor.get_value_raw()?;
             let spec: IndexSpec = bson::from_slice(&bytes)
                 .map_err(|e| CollectionError::Other(format!("index spec: {}", e)))?;
@@ -109,30 +226,32 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
     }
 
     pub fn insert_one(&self, mut document: Document) -> CollectionResult<InsertOneResult> {
-        let inserted_id = ensure_id(&mut document);
-        let key_str = extract_id_string(&document)?;
-        let mut cursor = self.cursor()?;
-        cursor.set_key_str(&key_str);
-        match cursor.search() {
-            Ok(()) => {
-                return Err(CollectionError::UniqueConstraintViolation(format!(
-                    "duplicate _id: {inserted_id}"
-                )))
+        self.session.with_savepoint(|| {
+            let inserted_id = ensure_id(&mut document);
+            let key_str = extract_id_string(&document)?;
+            let mut cursor = self.cursor()?;
+            cursor.set_key_str(&key_str);
+            match cursor.search() {
+                Ok(()) => {
+                    return Err(CollectionError::UniqueConstraintViolation(format!(
+                        "duplicate _id: {inserted_id}"
+                    )))
+                }
+                Err(crate::storage::StorageError::NotFound(_)) => {}
+                Err(err) => return Err(CollectionError::from(err)),
             }
-            Err(crate::storage::StorageError::NotFound(_)) => {}
-            Err(err) => return Err(CollectionError::from(err)),
-        }
-        self.insert_into_indexes(&document)?;
-        let doc_bytes = serialize_document(&document)?;
-        cursor.set_key_str(&key_str);
-        cursor.set_value_raw(&doc_bytes);
-        cursor.insert()?;
-        Ok(InsertOneResult { inserted_id })
+            self.insert_into_indexes(&document)?;
+            let doc_bytes = serialize_document(&document)?;
+            cursor.set_key_str(&key_str);
+            cursor.set_value_raw(&doc_bytes);
+            cursor.insert()?;
+            Ok(InsertOneResult { inserted_id })
+        })
     }
 
     pub fn find_one(&self, filter: Document) -> CollectionResult<Option<Document>> {
         let mut cursor = self.cursor()?;
-        while cursor.next().is_ok() {
+        while Collection::<S>::advance_index_cursor(&mut cursor)? {
             let doc_bytes = cursor.get_value_raw()?;
             let doc = deserialize_document(&doc_bytes)?;
             if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
@@ -145,7 +264,7 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
     pub fn find(&self, filter: Document) -> CollectionResult<Vec<Document>> {
         let mut results = Vec::new();
         let mut cursor = self.cursor()?;
-        while cursor.next().is_ok() {
+        while Collection::<S>::advance_index_cursor(&mut cursor)? {
             let doc_bytes = cursor.get_value_raw()?;
             let doc = deserialize_document(&doc_bytes)?;
             if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
@@ -156,9 +275,9 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
     }
 
     pub fn update_one(&self, filter: Document, update: Document) -> CollectionResult<UpdateResult> {
-        let mut cursor = self.cursor()?;
-        if cursor.next().is_ok() {
-            loop {
+        self.session.with_savepoint(|| {
+            let mut cursor = self.cursor()?;
+            while Collection::<S>::advance_index_cursor(&mut cursor)? {
                 let doc_bytes = cursor.get_value_raw()?;
                 let mut doc = deserialize_document(&doc_bytes)?;
                 if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
@@ -187,15 +306,12 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                         upserted_id: None,
                     });
                 }
-                if cursor.next().is_err() {
-                    break;
-                }
             }
-        }
-        Ok(UpdateResult {
-            matched_count: 0,
-            modified_count: 0,
-            upserted_id: None,
+            Ok(UpdateResult {
+                matched_count: 0,
+                modified_count: 0,
+                upserted_id: None,
+            })
         })
     }
 
@@ -204,11 +320,11 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
         filter: Document,
         update: Document,
     ) -> CollectionResult<UpdateResult> {
-        let mut cursor = self.cursor()?;
-        let mut matched = 0u64;
-        let mut modified = 0u64;
-        if cursor.next().is_ok() {
-            loop {
+        self.session.with_savepoint(|| {
+            let mut cursor = self.cursor()?;
+            let mut matched = 0u64;
+            let mut modified = 0u64;
+            while Collection::<S>::advance_index_cursor(&mut cursor)? {
                 let doc_bytes = cursor.get_value_raw()?;
                 let mut doc = deserialize_document(&doc_bytes)?;
                 if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
@@ -229,46 +345,47 @@ impl<'a, S: StorageSession> CollectionView<'a, S> {
                         cursor.update()?;
                     }
                 }
-                if cursor.next().is_err() {
-                    break;
-                }
             }
-        }
-        Ok(UpdateResult {
-            matched_count: matched,
-            modified_count: modified,
-            upserted_id: None,
+            Ok(UpdateResult {
+                matched_count: matched,
+                modified_count: modified,
+                upserted_id: None,
+            })
         })
     }
 
     pub fn delete_one(&self, filter: Document) -> CollectionResult<DeleteResult> {
-        let mut cursor = self.cursor()?;
-        while cursor.next().is_ok() {
-            let doc_bytes = cursor.get_value_raw()?;
-            let doc = deserialize_document(&doc_bytes)?;
-            if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
-                self.remove_from_indexes(&doc)?;
-                cursor.remove()?;
-                return Ok(DeleteResult { deleted_count: 1 });
+        self.session.with_savepoint(|| {
+            let mut cursor = self.cursor()?;
+            while Collection::<S>::advance_index_cursor(&mut cursor)? {
+                let doc_bytes = cursor.get_value_raw()?;
+                let doc = deserialize_document(&doc_bytes)?;
+                if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
+                    self.remove_from_indexes(&doc)?;
+                    cursor.remove()?;
+                    return Ok(DeleteResult { deleted_count: 1 });
+                }
             }
-        }
-        Ok(DeleteResult { deleted_count: 0 })
+            Ok(DeleteResult { deleted_count: 0 })
+        })
     }
 
     pub fn delete_many(&self, filter: Document) -> CollectionResult<DeleteResult> {
-        let mut cursor = self.cursor()?;
-        let mut deleted = 0u64;
-        while cursor.next().is_ok() {
-            let doc_bytes = cursor.get_value_raw()?;
-            let doc = deserialize_document(&doc_bytes)?;
-            if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
-                self.remove_from_indexes(&doc)?;
-                cursor.remove()?;
-                deleted += 1;
+        self.session.with_savepoint(|| {
+            let mut cursor = self.cursor()?;
+            let mut deleted = 0u64;
+            while Collection::<S>::advance_index_cursor(&mut cursor)? {
+                let doc_bytes = cursor.get_value_raw()?;
+                let doc = deserialize_document(&doc_bytes)?;
+                if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
+                    self.remove_from_indexes(&doc)?;
+                    cursor.remove()?;
+                    deleted += 1;
+                }
             }
-        }
-        Ok(DeleteResult {
-            deleted_count: deleted,
+            Ok(DeleteResult {
+                deleted_count: deleted,
+            })
         })
     }
 

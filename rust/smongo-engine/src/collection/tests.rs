@@ -95,6 +95,47 @@ fn test_find_one_not_found() {
 }
 
 #[test]
+fn test_find_one_and_delete_concurrent_sessions() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let temp_dir = TempDir::new().unwrap();
+    let db = Database::open(temp_dir.path().join("testdb")).unwrap();
+    db.collection("test")
+        .unwrap()
+        .insert_one(doc! { "_id": "item", "owner": "alice" })
+        .unwrap();
+    let collections: Vec<_> = (0..8).map(|_| db.collection("test").unwrap()).collect();
+    let barrier = Arc::new(Barrier::new(collections.len()));
+    let threads: Vec<_> = collections
+        .into_iter()
+        .map(|collection| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                collection
+                    .find_one_and_delete(
+                        doc! { "_id": "item", "owner": "alice" },
+                        DeleteOptions::default(),
+                        Some(doc! { "_id": 1 }),
+                        None,
+                    )
+                    .unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| **result == Some(doc! { "_id": "item" }))
+            .count(),
+        1
+    );
+    assert_eq!(results.iter().filter(|result| result.is_none()).count(), 7);
+}
+
+#[test]
 fn test_find_one_and_update_concurrent_sessions() {
     use std::sync::{Arc, Barrier};
     use std::thread;

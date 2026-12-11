@@ -76,6 +76,7 @@ impl StorageBackend for RedbBackend {
             in_transaction: Arc::new(AtomicBool::new(false)),
             pending_writes: Arc::new(Mutex::new(HashMap::new())),
             write_transaction: Mutex::new(None),
+            operation_lock: parking_lot::ReentrantMutex::new(()),
         })
     }
 
@@ -101,6 +102,7 @@ pub struct RedbSession {
     db: Arc<Database>,
     in_transaction: Arc<AtomicBool>,
     pending_writes: Arc<Mutex<PendingWriteMap>>,
+    operation_lock: parking_lot::ReentrantMutex<()>,
 }
 
 impl StorageSession for RedbSession {
@@ -159,7 +161,38 @@ impl StorageSession for RedbSession {
         self.in_transaction.load(Ordering::SeqCst)
     }
 
+    fn with_savepoint<T, E, F>(&self, operation: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce() -> Result<T, E>,
+    {
+        let _operation_guard = self.operation_lock.lock();
+        if !self.in_transaction() {
+            return operation();
+        }
+        let lengths: HashMap<String, usize> = lock_map(&self.pending_writes)?
+            .iter()
+            .map(|(table, writes)| (table.clone(), writes.len()))
+            .collect();
+        match operation() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let mut pending = lock_map(&self.pending_writes)?;
+                pending.retain(|table, writes| {
+                    if let Some(length) = lengths.get(table) {
+                        writes.truncate(*length);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Err(error)
+            }
+        }
+    }
+
     fn begin_transaction(&self) -> StorageResult<()> {
+        let _operation_guard = self.operation_lock.lock();
         let mut transaction = lock_map(&self.write_transaction)?;
         if transaction.is_some() {
             return Err(StorageError::Other("transaction already active".into()));
@@ -175,6 +208,7 @@ impl StorageSession for RedbSession {
     }
 
     fn commit_transaction(&self) -> StorageResult<()> {
+        let _operation_guard = self.operation_lock.lock();
         let txn = lock_map(&self.write_transaction)?
             .take()
             .ok_or_else(|| StorageError::Other("no transaction active".into()))?;
@@ -208,6 +242,7 @@ impl StorageSession for RedbSession {
     }
 
     fn rollback_transaction(&self) -> StorageResult<()> {
+        let _operation_guard = self.operation_lock.lock();
         lock_map(&self.pending_writes)?.clear();
         self.in_transaction.store(false, Ordering::SeqCst);
         let txn = lock_map(&self.write_transaction)?
@@ -258,6 +293,7 @@ impl StorageSession for RedbSession {
             in_transaction: Arc::new(AtomicBool::new(false)),
             pending_writes: Arc::new(Mutex::new(HashMap::new())),
             write_transaction: Mutex::new(None),
+            operation_lock: parking_lot::ReentrantMutex::new(()),
         })
     }
 }

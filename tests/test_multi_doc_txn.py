@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import pytest
+from bson import Decimal128
 
-from smongo._smongo_core import RedbLocalClient
+from smongo._smongo_core import DuplicateKeyError, RedbLocalClient
 from smongo.storage.transaction import TransactionSession, _txn_state, get_active_txn_session
 
 
@@ -68,6 +69,116 @@ class TestTransactionSession:
 
 
 class TestAtomicity:
+    def test_find_one_and_replace_transaction_rollback(self, client, db):
+        coll = db.collection("replacement")
+        coll.insert_one({"_id": "item", "value": "original"})
+        txn = TransactionSession(client)
+        txn.activate()
+        assert coll.find_one_and_replace({"_id": "item"}, {"value": "changed"}) == {
+            "_id": "item",
+            "value": "original",
+        }
+        assert coll.find_one({"_id": "item"})["value"] == "changed"
+        txn.rollback()
+        assert coll.find_one({"_id": "item"})["value"] == "original"
+
+    def test_find_and_modify_transaction_upserts_and_duplicate_failure(self, client, db):
+        coll = db.collection("modify_transaction")
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "existing", "key": 1})
+        txn = TransactionSession(client)
+        txn.activate()
+        assert coll.find_one_and_update(
+            {"_id": "new", "owner": "alice"},
+            {"$set": {"key": 2}, "$setOnInsert": {"created": True}},
+            upsert=True,
+            return_document="after",
+            projection={"_id": 1, "created": 1},
+        ) == {"_id": "new", "created": True}
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_replace({"_id": "new"}, {"key": 1})
+        assert coll.find_one({"_id": "new"})["key"] == 2
+        assert coll.find_one_and_replace({"_id": "new"}, {"key": 3}, return_document="after") == {
+            "_id": "new",
+            "key": 3,
+        }
+        txn.commit()
+        assert [doc["_id"] for doc in coll.find({"key": 3})] == ["new"]
+        assert coll.find({"key": 2}) == []
+        assert [doc["_id"] for doc in coll.find({"key": 1})] == ["existing"]
+
+    def test_find_one_and_delete_projection_rollback(self, client, db):
+        coll = db.collection("projected_delete")
+        coll.insert_one({"_id": "item", "owner": "alice"})
+        txn = TransactionSession(client)
+        txn.activate()
+        assert coll.find_one_and_delete({"_id": "item"}, projection={"_id": 1}) == {"_id": "item"}
+        assert coll.find_one({"_id": "item"}) is None
+        txn.rollback()
+        assert coll.find_one({"_id": "item"})["owner"] == "alice"
+
+    def test_find_one_and_delete_sorted_transaction_uses_pending_writes(self, client, db):
+        coll = db.collection("sorted_delete")
+        coll.insert_one({"_id": "first", "score": 1})
+        txn = TransactionSession(client)
+        txn.activate()
+        coll.insert_one({"_id": "second", "score": 3})
+        coll.insert_one({"_id": "third", "score": 2})
+        assert coll.find_one_and_delete({}, projection={"_id": 1}, sort={"score": -1}) == {
+            "_id": "second"
+        }
+        txn.rollback()
+        assert coll.find_one({"_id": "first"})["score"] == 1
+        assert coll.find_one({"_id": "second"}) is None
+
+    def test_find_one_and_delete_sorted_transaction_commit_and_errors(self, client, db):
+        coll = db.collection("sorted_delete_commit")
+        coll.insert_many(
+            [
+                {"_id": "first", "owner": "alice", "score": 1},
+                {"_id": "second", "owner": "alice", "score": 3},
+                {"_id": "other", "owner": "bob", "score": 4},
+            ]
+        )
+        txn = TransactionSession(client)
+        txn.activate()
+        with pytest.raises(RuntimeError, match="projection"):
+            coll.find_one_and_delete(
+                {"owner": "alice"}, projection={"owner": 1, "score": 0}, sort={"score": -1}
+            )
+        assert coll.find_one_and_delete({"owner": "nobody"}, sort={"score": -1}) is None
+        assert coll.find_one_and_delete(
+            {"owner": "alice"}, projection={"score": 0}, sort={"score": -1}
+        ) == {"_id": "second", "owner": "alice"}
+        txn.commit()
+        assert coll.find_one({"_id": "second"}) is None
+        assert coll.find_one({"_id": "first"}) is not None
+        assert coll.find_one({"_id": "other"}) is not None
+
+    def test_decimal128_native_round_trip_including_transaction(self, client, db):
+        coll = db.collection("decimal_round_trip")
+        values = [Decimal128("1.00"), Decimal128("-0"), Decimal128("NaN"), Decimal128("Infinity")]
+        coll.insert_one({"_id": "item", "values": values})
+        assert [v.bid for v in coll.get_by_id("item")["values"]] == [v.bid for v in values]
+        txn = TransactionSession(client)
+        txn.activate()
+        image = coll.find_one_and_delete({"_id": "item"})
+        assert [v.bid for v in image["values"]] == [v.bid for v in values]
+        txn.rollback()
+        assert [v.bid for v in coll.get_by_id("item")["values"]] == [v.bid for v in values]
+
+    def test_decimal128_unique_index_checks_pending_transaction_writes(self, client, db):
+        coll = db.collection("decimal_unique")
+        coll.create_index("key", unique=True)
+        txn = TransactionSession(client)
+        txn.activate()
+        coll.insert_one({"_id": "first", "key": Decimal128("1.00")})
+        with pytest.raises(DuplicateKeyError, match="duplicate key"):
+            coll.insert_one({"_id": "second", "key": 1})
+        txn.rollback()
+        assert coll.find_one({"_id": "first"}) is None
+        assert coll.find_one({"_id": "second"}) is None
+
     def test_index_storage_collision_with_pending_writes(self, client, db):
         coll = db.collection("collision")
         coll.create_index("key", unique=True)
@@ -78,6 +189,32 @@ class TestAtomicity:
         txn.commit()
         assert [doc["_id"] for doc in coll.find({"key": "ab"})] == ["c"]
         assert [doc["_id"] for doc in coll.find({"key": "a"})] == ["bc"]
+
+    def test_failed_unique_update_does_not_corrupt_transaction_indexes(self, client, db):
+        coll = db.collection("failed_unique_update")
+        coll.create_index("a", unique=True)
+        coll.create_index("b", unique=True)
+        coll.insert_one({"_id": "one", "a": 1, "b": 1})
+        coll.insert_one({"_id": "two", "a": 2, "b": 2})
+        txn = TransactionSession(client)
+        txn.activate()
+        coll.insert_one({"_id": "three", "a": 4, "b": 4})
+        with pytest.raises(DuplicateKeyError):
+            coll.update_one({"_id": "two"}, {"$set": {"a": 3, "b": 1}})
+        with pytest.raises(DuplicateKeyError):
+            coll.insert_one({"_id": "bad", "a": 5, "b": 1})
+        with pytest.raises(DuplicateKeyError):
+            coll.insert_many(
+                [{"_id": "batch", "a": 6, "b": 6}, {"_id": "duplicate", "a": 7, "b": 1}]
+            )
+        txn.commit()
+        assert [doc["_id"] for doc in coll.find({"a": 2})] == ["two"]
+        assert [doc["_id"] for doc in coll.find({"b": 2})] == ["two"]
+        assert coll.find({"a": 3}) == []
+        assert [doc["_id"] for doc in coll.find({"a": 4})] == ["three"]
+        assert coll.find_one({"_id": "batch"}) is None
+        coll.insert_one({"_id": "good", "a": 5, "b": 5})
+        assert [doc["_id"] for doc in coll.find({"a": 5})] == ["good"]
 
     def test_abort_multi_collection_insert(self, client, db):
         """Start txn, insert into 2 collections, abort -> both empty."""

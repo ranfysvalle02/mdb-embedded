@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from bson import Decimal128
 from bson.int64 import Int64
 from pymongo import MongoClient as PyMongoClient
 from pymongo import ReturnDocument
@@ -137,6 +138,12 @@ class TestPymongoCRUD:
 
 
 class TestPymongoFindAdvanced:
+    def test_sort_before_excluding_sort_key(self, coll):
+        coll.insert_many([{"_id": str(i), "seq": i} for i in (3, 1, 2, 4)])
+        docs = list(coll.find({}, {"seq": 0}).sort("seq", -1).skip(1).limit(2))
+        assert [doc["_id"] for doc in docs] == ["3", "2"]
+        assert all("seq" not in doc for doc in docs)
+
     def test_find_with_sort(self, coll):
         coll.insert_many([{"v": 3}, {"v": 1}, {"v": 2}])
         docs = list(coll.find({}).sort("v", 1))
@@ -167,6 +174,69 @@ class TestPymongoFindAdvanced:
 
 
 class TestPymongoFindAndModify:
+    def test_decimal_unique_index_rejects_equivalent_upsert(self, coll):
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "first", "key": Decimal128("1.00")})
+        assert coll.find_one({"_id": "first"})["key"] == Decimal128("1.00")
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update({"_id": "second"}, {"$set": {"key": 1}}, upsert=True)
+        assert coll.find_one({"_id": "second"}) is None
+
+    def test_many_distinct_id_upserts_with_owner_conflicts(self, coll):
+        coll.create_index("_id", unique=True)
+
+        def claim(i):
+            item_id = str(i)
+            doc = coll.find_one_and_update(
+                {"_id": item_id, "owner": "alice"},
+                {"$set": {"value": i}},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+            with pytest.raises(DuplicateKeyError):
+                coll.find_one_and_update(
+                    {"_id": item_id, "owner": "bob"},
+                    {"$set": {"value": -1}},
+                    upsert=True,
+                )
+            return doc["_id"]
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            assert set(pool.map(claim, range(1, 101))) == {str(i) for i in range(1, 101)}
+        assert coll.count_documents({"owner": "alice"}) == 100
+
+    def test_invalid_delete_projection_does_not_delete(self, coll):
+        coll.insert_one({"_id": "item", "a": 1, "b": 2})
+        with pytest.raises(OperationFailure):
+            coll.find_one_and_delete({"_id": "item"}, {"a": 1, "b": 0})
+        assert coll.find_one({"_id": "item"}) is not None
+
+    def test_sorted_delete_projects_correct_document(self, coll):
+        coll.insert_many([{"_id": str(i), "seq": i} for i in (1, 3, 2)])
+        assert coll.find_one_and_delete({}, {"_id": 1}, sort=[("seq", -1)]) == {"_id": "3"}
+        assert {doc["_id"] for doc in coll.find({})} == {"1", "2"}
+
+    def test_concurrent_delete_returns_document_once(self, coll):
+        coll.insert_one({"_id": "item", "owner": "alice"})
+        barrier = threading.Barrier(8)
+
+        def delete(_):
+            barrier.wait()
+            return coll.find_one_and_delete({"_id": "item", "owner": "alice"}, {"_id": 1})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(delete, range(8)))
+        assert results.count({"_id": "item"}) == 1
+        assert results.count(None) == 7
+
+    def test_find_one_and_delete_projection(self, coll):
+        coll.insert_one({"_id": "item", "owner": "alice", "value": 1})
+        assert coll.find_one_and_delete({"_id": "item", "owner": "bob"}, {"_id": 1}) is None
+        assert coll.find_one_and_delete({"_id": "item", "owner": "alice"}, {"_id": 1}) == {
+            "_id": "item"
+        }
+        assert coll.find_one({"_id": "item"}) is None
+
     def test_unique_index_numeric_equivalence_on_upsert(self, coll):
         coll.create_index("key", unique=True)
         coll.insert_one({"_id": "first", "key": 1})

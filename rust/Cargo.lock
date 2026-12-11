@@ -1701,7 +1701,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "smongo-c"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "bson",
  "cbindgen",
@@ -1710,14 +1710,16 @@ dependencies = [
 
 [[package]]
 name = "smongo-engine"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
+ "bigdecimal",
  "bson",
  "chrono",
  "console_error_panic_hook",
  "criterion",
  "getrandom 0.2.17",
  "js-sys",
+ "num-bigint",
  "parking_lot",
  "rand 0.8.5",
  "redb",
@@ -1734,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "smongo-macros"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "quote",
  "syn",
@@ -1742,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "smongo-node"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "bson",
  "napi",
@@ -1754,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "smongo-py"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "base64",
  "bson",

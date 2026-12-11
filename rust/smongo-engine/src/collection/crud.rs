@@ -47,7 +47,7 @@ fn project_value(value: &Bson, fields: &Document, inclusion: bool) -> Bson {
     }
 }
 
-fn project_find(docs: Vec<Document>, projection: &Document) -> CollectionResult<Vec<Document>> {
+pub fn project_find(docs: Vec<Document>, projection: &Document) -> CollectionResult<Vec<Document>> {
     if projection.is_empty() {
         return Ok(docs);
     }
@@ -117,7 +117,10 @@ fn project_find(docs: Vec<Document>, projection: &Document) -> CollectionResult<
         .collect())
 }
 
-fn build_upsert_document(filter: &Document, update: &Document) -> CollectionResult<Document> {
+pub(super) fn build_upsert_document(
+    filter: &Document,
+    update: &Document,
+) -> CollectionResult<Document> {
     let mut doc = extract_equality_fields(filter);
     let original_id = doc.get("_id").cloned();
     crate::update::apply_update_for_upsert(&mut doc, update)
@@ -847,6 +850,59 @@ impl<S: StorageSession> Collection<S> {
     /// `DeleteResult` with deleted count
     pub fn delete_one(&self, filter: Document) -> CollectionResult<DeleteResult> {
         self.delete_one_with_options(filter, DeleteOptions::default())
+    }
+
+    pub fn find_one_and_delete(
+        &self,
+        filter: Document,
+        options: DeleteOptions,
+        projection: Option<Document>,
+        sort: Option<Document>,
+    ) -> CollectionResult<Option<Document>> {
+        if let Some(ref projection) = projection {
+            project_find(Vec::new(), projection)?;
+        }
+        self.with_batched_write(|col| {
+            let before = if let Some(sort) = sort {
+                col.find_one_with_options(
+                    filter,
+                    FindOptions {
+                        sort: Some(sort),
+                        ..Default::default()
+                    },
+                )?
+            } else {
+                let mut cursor = col.cursor()?;
+                let mut found = None;
+                loop {
+                    match cursor.next() {
+                        Ok(()) => {}
+                        Err(crate::storage::StorageError::NotFound(_)) => break,
+                        Err(err) => return Err(err.into()),
+                    }
+                    let doc = deserialize_document(&cursor.get_value_raw()?)?;
+                    if eval_query(&doc, &filter).map_err(CollectionError::QueryError)? {
+                        found = Some(doc);
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some(doc) = before {
+                let id = doc
+                    .get("_id")
+                    .cloned()
+                    .ok_or(CollectionError::MissingIdError)?;
+                let image = match projection {
+                    Some(projection) => project_find(vec![doc], &projection)?.pop(),
+                    None => Some(doc),
+                };
+                col.delete_one_inner(bson::doc! { "_id": id }, options)?;
+                Ok(image)
+            } else {
+                Ok(None)
+            }
+        })
     }
 
     pub fn delete_one_with_options(

@@ -1,4 +1,6 @@
+use bigdecimal::BigDecimal;
 use bson::{Bson, Document};
+use num_bigint::BigInt;
 
 use super::{
     deserialize_document, extract_id_string, Collection, CollectionError, CollectionResult,
@@ -10,6 +12,59 @@ use crate::index::{
     validate_custom_index_name, IndexOptions, IndexSpec,
 };
 use crate::storage::{StorageCursor, StorageSession};
+
+fn numeric_key(value: &Bson) -> CollectionResult<Option<String>> {
+    let number = match value {
+        Bson::Int32(n) => BigDecimal::from(*n),
+        Bson::Int64(n) => BigDecimal::from(*n),
+        Bson::Double(n) if n.is_nan() => return Ok(Some("NaN".into())),
+        Bson::Double(n) if n.is_infinite() => {
+            return Ok(Some(
+                if n.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                }
+                .into(),
+            ));
+        }
+        Bson::Double(n) => {
+            // An IEEE-754 value is significand * 2^exponent; negative
+            // exponents become significand * 5^-exponent / 10^-exponent.
+            let bits = n.to_bits();
+            let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+            let fraction = bits & ((1u64 << 52) - 1);
+            let (significand, exponent) = if exponent_bits == 0 {
+                (fraction, -1074)
+            } else {
+                (fraction | (1u64 << 52), exponent_bits - 1023 - 52)
+            };
+            let mut coefficient = BigInt::from(significand);
+            if n.is_sign_negative() {
+                coefficient = -coefficient;
+            }
+            if exponent >= 0 {
+                BigDecimal::new(coefficient << exponent as usize, 0)
+            } else {
+                let scale = (-exponent) as u32;
+                BigDecimal::new(coefficient * BigInt::from(5u8).pow(scale), i64::from(scale))
+            }
+        }
+        Bson::Decimal128(n) => {
+            let text = n.to_string();
+            if text.contains("NaN") {
+                return Ok(Some("NaN".into()));
+            }
+            if text == "Infinity" || text == "-Infinity" {
+                return Ok(Some(text));
+            }
+            text.parse::<BigDecimal>()
+                .map_err(|e| CollectionError::Other(format!("invalid Decimal128: {e}")))?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(number.normalized().to_string()))
+}
 
 impl<S: StorageSession> Collection<S> {
     // ============================================================
@@ -294,7 +349,7 @@ impl<S: StorageSession> Collection<S> {
     // INTERNAL INDEX MAINTENANCE
     // ============================================================
 
-    fn advance_index_cursor<C: StorageCursor>(cursor: &mut C) -> CollectionResult<bool> {
+    pub(super) fn advance_index_cursor<C: StorageCursor>(cursor: &mut C) -> CollectionResult<bool> {
         match cursor.next() {
             Ok(()) => Ok(true),
             Err(crate::storage::StorageError::NotFound(_)) => Ok(false),
@@ -314,7 +369,7 @@ impl<S: StorageSession> Collection<S> {
         let scan_all = keys.keys().any(|field| {
             matches!(
                 crate::paths::get_value(document, field),
-                Some(Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_))
+                Some(Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_))
             )
         });
         if scan_all {
@@ -346,7 +401,7 @@ impl<S: StorageSession> Collection<S> {
             data_cursor.search()?;
             let doc = deserialize_document(&data_cursor.get_value_raw()?)?;
             if (scan_all || extract_index_key_with_collation(&doc, keys, collation) == prefix)
-                && Self::index_values_equal(&doc, document, keys, collation)
+                && Self::index_values_equal(&doc, document, keys, collation)?
             {
                 return Ok(true);
             }
@@ -363,7 +418,7 @@ impl<S: StorageSession> Collection<S> {
         right: &Document,
         keys: &Document,
         collation: Option<&crate::collation::Collation>,
-    ) -> bool {
+    ) -> CollectionResult<bool> {
         fn integer_double_equal(integer: i64, double: f64) -> bool {
             double.is_finite()
                 && double.fract() == 0.0
@@ -372,10 +427,10 @@ impl<S: StorageSession> Collection<S> {
                 && double as i64 == integer
         }
 
-        keys.keys().all(|field| {
+        for field in keys.keys() {
             let a = crate::paths::get_value(left, field);
             let b = crate::paths::get_value(right, field);
-            match (a, b) {
+            let equal = match (a, b) {
                 (Some(Bson::String(a)), Some(Bson::String(b))) => match collation {
                     Some(c) => c.index_key_bytes(a) == c.index_key_bytes(b),
                     None => a == b,
@@ -388,10 +443,21 @@ impl<S: StorageSession> Collection<S> {
                 }
                 (Some(Bson::Int64(a)), Some(Bson::Double(b)))
                 | (Some(Bson::Double(b)), Some(Bson::Int64(a))) => integer_double_equal(*a, *b),
-                (Some(Bson::Double(a)), Some(Bson::Double(b))) if a.is_nan() && b.is_nan() => true,
+                (Some(Bson::Double(a)), Some(Bson::Double(b))) => {
+                    a == b || (a.is_nan() && b.is_nan())
+                }
+                (Some(a), Some(b)) => match (numeric_key(a)?, numeric_key(b)?) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => a == b,
+                    _ => false,
+                },
                 _ => a == b,
+            };
+            if !equal {
+                return Ok(false);
             }
-        })
+        }
+        Ok(true)
     }
 
     fn unique_rebuild_key(
@@ -403,17 +469,12 @@ impl<S: StorageSession> Collection<S> {
         for field in keys.keys() {
             let mut item = Document::new();
             if let Some(value) = crate::paths::get_value(document, field) {
+                if let Some(numeric) = numeric_key(value)? {
+                    item.insert("numeric", numeric);
+                    fields.push(Bson::Document(item));
+                    continue;
+                }
                 let normalized = match value {
-                    Bson::Int32(n) => Bson::Int64(i64::from(*n)),
-                    Bson::Double(n)
-                        if n.is_finite()
-                            && n.fract() == 0.0
-                            && *n >= i64::MIN as f64
-                            && *n < -(i64::MIN as f64) =>
-                    {
-                        Bson::Int64(*n as i64)
-                    }
-                    Bson::Double(n) if n.is_nan() => Bson::Double(f64::NAN),
                     Bson::String(s) => match collation {
                         Some(c) => Bson::Binary(bson::Binary {
                             subtype: bson::spec::BinarySubtype::Generic,
@@ -570,9 +631,10 @@ impl<S: StorageSession> Collection<S> {
             if let Some(ref mut seen) = seen_keys {
                 let unique_key = Self::unique_rebuild_key(&doc, keys, collation.as_ref())?;
                 let documents = seen.entry(unique_key).or_default();
-                if documents.iter().any(|existing| {
-                    Self::index_values_equal(existing, &doc, keys, collation.as_ref())
-                }) {
+                for existing in documents.iter() {
+                    if !Self::index_values_equal(existing, &doc, keys, collation.as_ref())? {
+                        continue;
+                    }
                     let field_names: Vec<&str> = keys.keys().map(|s| s.as_str()).collect();
                     return Err(CollectionError::UniqueConstraintViolation(format!(
                         "Duplicate key for index on fields: {}",
@@ -848,7 +910,7 @@ impl<S: StorageSession> Collection<S> {
                             new_doc,
                             &index_spec.keys,
                             collation.as_ref(),
-                        ))
+                        )?)
                 {
                     continue;
                 }

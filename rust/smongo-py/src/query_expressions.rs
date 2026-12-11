@@ -125,6 +125,23 @@ pub fn apply_projection<'py>(
     apply_projection_single(doc.py(), doc, fields)
 }
 
+#[pyfunction]
+pub fn apply_find_projection<'py>(
+    doc: &Bound<'py, PyAny>,
+    fields: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = doc.py();
+    let doc = crate::bson_helpers::pydict_to_doc(doc.cast::<PyDict>()?)?;
+    let fields = crate::bson_helpers::pydict_to_doc(fields.cast::<PyDict>()?)?;
+    let result = smongo_engine::collection::project_find(vec![doc], &fields)
+        .map_err(|e| crate::engine_errors::map_collection_error(e, "find projection"))?;
+    let projected = result
+        .into_iter()
+        .next()
+        .ok_or_else(|| PyValueError::new_err("find projection returned no document"))?;
+    Ok(crate::bson_helpers::doc_to_pydict(py, &projected)?.into_any())
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

@@ -237,9 +237,9 @@ class TestAsyncCollection:
         acol = AsyncCollection(coll)
 
         async def run():
-            await acol.insert_one({"k": 1})
-            doc = await acol.find_one_and_delete({"k": 1})
-            assert doc is not None
+            await acol.insert_one({"_id": "item", "k": 1})
+            doc = await acol.find_one_and_delete({"k": 1}, {"_id": 1})
+            assert doc == {"_id": "item"}
             assert await acol.count_documents({}) == 0
 
         asyncio.run(run())

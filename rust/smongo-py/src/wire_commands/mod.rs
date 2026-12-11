@@ -243,4 +243,10 @@ pub(crate) fn apply_sort_py<'py>(
     Ok(result.into_any())
 }
 
-pub(crate) use crate::query_expressions::apply_projection_single;
+pub(crate) fn apply_projection_single<'py>(
+    _py: Python<'py>,
+    doc: &Bound<'py, PyAny>,
+    fields: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::query_expressions::apply_find_projection(doc, fields)
+}

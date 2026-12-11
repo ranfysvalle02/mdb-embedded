@@ -8,6 +8,8 @@ MongoClient("local://./path") -> embedded smongo-engine + redb (only ``local://`
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 
 from pymongo.errors import DuplicateKeyError as PyMongoDuplicateKeyError
@@ -27,6 +29,14 @@ from .storage.redb_engine import RedbClient, RedbCollection
 from .sync import SyncManager
 
 log = logging.getLogger("smongo.client")
+
+
+@contextmanager
+def _translate_duplicate_key() -> Iterator[None]:
+    try:
+        yield
+    except DuplicateKeyError as exc:
+        raise PyMongoDuplicateKeyError(str(exc)) from exc
 
 
 def _get_version() -> str:
@@ -437,25 +447,19 @@ class Collection:
         query = query or {}
         if self.mode == "remote":
             return self.backend.find(query, projection)
-        # Both RedbCollection and RedbLocalCollection accept projection
-        # as a kwarg on find(); use it when the backend supports it.
-        if projection and hasattr(self.backend, "find"):
-            docs = self.backend.find(query, projection=projection)
-            coll_getter = self._make_collection_getter()
-            return Cursor(docs, collection_getter=coll_getter)
         streaming = getattr(self.backend, "find_streaming", None) or getattr(
             self.backend, "find_iter", None
         )
         if streaming is not None:
             lazy_iter = streaming(query)
             coll_getter = self._make_collection_getter()
-            c = Cursor(lazy_iter, collection_getter=coll_getter)
+            c = Cursor(lazy_iter, collection_getter=coll_getter, find_projection=True)
             if projection:
                 c = c.projection(projection)
             return c
         docs = self.backend.find(query)
         coll_getter = self._make_collection_getter()
-        c = Cursor(docs, collection_getter=coll_getter)
+        c = Cursor(docs, collection_getter=coll_getter, find_projection=True)
         if projection:
             c = c.projection(projection)
         return c
@@ -586,13 +590,15 @@ class Collection:
         """Insert a single document and return the result."""
         if self.mode == "remote":
             return self.backend.insert_one(doc)
-        return self.backend.insert_one(doc)
+        with _translate_duplicate_key():
+            return self.backend.insert_one(doc)
 
     def insert_many(self, docs: list[Document]) -> InsertResult | Any:
         """Insert multiple documents in a single transaction."""
         if self.mode == "remote":
             return self.backend.insert_many(docs)
-        return self.backend.insert_many(docs)
+        with _translate_duplicate_key():
+            return self.backend.insert_many(docs)
 
     def update_one(
         self, query: Filter, update: UpdateSpec, upsert: bool = False
@@ -600,7 +606,8 @@ class Collection:
         """Update the first document matching *query* using *update* operators."""
         if self.mode == "remote":
             return self.backend.update_one(query, update, upsert=upsert)
-        return self.backend.update(query, update, multi=False, upsert=upsert)
+        with _translate_duplicate_key():
+            return self.backend.update(query, update, multi=False, upsert=upsert)
 
     def update_many(
         self, query: Filter, update: UpdateSpec, upsert: bool = False
@@ -608,7 +615,8 @@ class Collection:
         """Update all documents matching *query* using *update* operators."""
         if self.mode == "remote":
             return self.backend.update_many(query, update, upsert=upsert)
-        return self.backend.update(query, update, multi=True, upsert=upsert)
+        with _translate_duplicate_key():
+            return self.backend.update(query, update, multi=True, upsert=upsert)
 
     def delete_one(self, query: Filter) -> DeleteResult | Any:
         """Delete the first document matching *query*."""
@@ -630,7 +638,8 @@ class Collection:
         """Replace a single document matching *query* with *replacement*."""
         if self.mode == "remote":
             return self.backend.replace_one(query, replacement, upsert=upsert)
-        result = self.backend.find_one_and_replace(query, replacement, upsert=upsert)
+        with _translate_duplicate_key():
+            result = self.backend.find_one_and_replace(query, replacement, upsert=upsert)
         if result is not None:
             return UpdateResult(1, 1)
         if upsert:
@@ -659,7 +668,7 @@ class Collection:
             )
         if isinstance(projection, list):
             projection = dict.fromkeys(projection, 1)
-        try:
+        with _translate_duplicate_key():
             return cast(
                 Document | None,
                 self.backend.find_one_and_update(
@@ -670,8 +679,6 @@ class Collection:
                     return_document="after" if after else "before",
                 ),
             )
-        except DuplicateKeyError as exc:
-            raise PyMongoDuplicateKeyError(str(exc)) from exc
 
     def find_one_and_replace(
         self,
@@ -682,14 +689,26 @@ class Collection:
         return_document: str = "before",
     ) -> Document | None:
         """Atomically find a document and replace it, returning the pre- or post-image."""
-        result = self.backend.find_one_and_replace(
-            query, replacement, upsert=upsert, return_document=return_document
-        )
+        if self.mode == "remote":
+            result = self.backend.find_one_and_replace(
+                query, replacement, upsert=upsert, return_document=return_document
+            )
+        else:
+            with _translate_duplicate_key():
+                result = self.backend.find_one_and_replace(
+                    query, replacement, upsert=upsert, return_document=return_document
+                )
         return cast(Document | None, result)
 
-    def find_one_and_delete(self, query: Filter) -> Document | None:
-        """Atomically find a document and delete it, returning the deleted document."""
-        result = self.backend.find_one_and_delete(query)
+    def find_one_and_delete(
+        self, query: Filter, projection: Projection | None = None
+    ) -> Document | None:
+        """Atomically delete and return one matching document with optional projection."""
+        if self.mode == "remote":
+            return cast(Document | None, self.backend.find_one_and_delete(query, projection))
+        if isinstance(projection, list):
+            projection = dict.fromkeys(projection, 1)
+        result = self.backend.find_one_and_delete(query, projection=projection)
         return cast(Document | None, result)
 
     # -- bulk_write ----------------------------------------------------
@@ -745,6 +764,8 @@ class Collection:
                 OSError,
             ) as exc:
                 if ordered:
+                    if isinstance(exc, DuplicateKeyError):
+                        raise PyMongoDuplicateKeyError(str(exc)) from exc
                     raise
                 result.write_errors.append(
                     {
@@ -762,7 +783,8 @@ class Collection:
         """Create an index on *keys* and return its name."""
         if self.mode == "remote":
             return self.backend.create_index(keys, **kwargs)
-        return self.backend.create_index(keys, **kwargs)
+        with _translate_duplicate_key():
+            return self.backend.create_index(keys, **kwargs)
 
     def drop_index(self, name: str) -> None:
         """Drop the index identified by *name*."""

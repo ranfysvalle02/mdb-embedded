@@ -786,39 +786,22 @@ fn cmd_find_and_modify(
     let doc: Bound<'_, PyAny>;
 
     if remove {
-        if let Some(ref sort) = sort_spec {
-            if sort.is_truthy()? {
-                let matching_py = coll_py.bind(py).borrow().find(py, &qd, None)?;
-                let matching = apply_sort_py(py, matching_py.bind(py).as_any(), sort)?;
-                if matching.is_truthy()? && matching.len()? > 0 {
-                    let first = matching.get_item(0)?;
-                    let id_filter = PyDict::new(py);
-                    id_filter.set_item("_id", first.get_item("_id")?)?;
-                    doc = coll_py
-                        .bind(py)
-                        .borrow()
-                        .find_one_and_delete_core(py, &id_filter, false)?
-                        .bind(py)
-                        .clone();
-                } else {
-                    doc = py.None().into_bound(py);
-                }
-            } else {
-                doc = coll_py
-                    .bind(py)
-                    .borrow()
-                    .find_one_and_delete_core(py, &qd, false)?
-                    .bind(py)
-                    .clone();
-            }
-        } else {
-            doc = coll_py
-                .bind(py)
-                .borrow()
-                .find_one_and_delete_core(py, &qd, false)?
-                .bind(py)
-                .clone();
-        }
+        let sort = sort_spec
+            .as_ref()
+            .filter(|v| !v.is_none())
+            .map(|v| v.cast::<PyDict>())
+            .transpose()?;
+        let projection = fields
+            .as_ref()
+            .filter(|v| !v.is_none())
+            .map(|v| v.cast::<PyDict>())
+            .transpose()?;
+        doc = coll_py
+            .bind(py)
+            .borrow()
+            .find_one_and_delete_core(py, &qd, false, projection, sort)?
+            .bind(py)
+            .clone();
     } else if let Some(ref us) = update_spec {
         if !us.is_none() {
             let us_bound = us;
@@ -879,16 +862,7 @@ fn cmd_find_and_modify(
     if !doc.is_none() {
         let norm_doc_py = crate::wire_codec::normalize_outbound(py, &doc)?;
         let norm_doc = norm_doc_py.bind(py);
-        if let Some(ref f) = fields {
-            if f.is_truthy()? {
-                let projected = apply_projection_single(py, norm_doc, f)?;
-                resp.set_item("value", projected)?;
-            } else {
-                resp.set_item("value", norm_doc)?;
-            }
-        } else {
-            resp.set_item("value", norm_doc)?;
-        }
+        resp.set_item("value", norm_doc)?;
     } else {
         resp.set_item("value", py.None())?;
     }

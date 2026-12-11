@@ -64,7 +64,11 @@ class Cursor:
     """
 
     def __init__(
-        self, docs: Iterable[Document], collection_getter: CollectionGetter | None = None
+        self,
+        docs: Iterable[Document],
+        collection_getter: CollectionGetter | None = None,
+        *,
+        find_projection: bool = False,
     ) -> None:
         if isinstance(docs, list):
             self._materialized: list[Document] | None = docs
@@ -76,6 +80,7 @@ class Cursor:
         self._skip_val: int | None = None
         self._projection_spec: Projection | None = None
         self._collection_getter = collection_getter
+        self._find_projection = find_projection
         self._resolved: list[Document] | None = None
 
     # ── Internal helpers ─────────────────────────────────────────────
@@ -170,7 +175,7 @@ class Cursor:
                 self._materialized = docs
 
         if self._projection_spec:
-            docs = _apply_projection(docs, self._projection_spec)
+            docs = _apply_projection(docs, self._projection_spec, self._find_projection)
 
         resolved: list[Document] = cast(list[Document], docs)
         self._resolved = resolved
@@ -194,7 +199,11 @@ class Cursor:
 
     def find(self, query: Filter) -> Cursor:
         fn = compile_query(query)
-        return Cursor([d for d in self._materialize() if fn(d)], self._collection_getter)
+        return Cursor(
+            [d for d in self._materialize() if fn(d)],
+            self._collection_getter,
+            find_projection=self._find_projection,
+        )
 
     def count(self) -> int:
         return len(self._resolve())
@@ -355,29 +364,37 @@ def _optimize_pipeline(pipeline: Pipeline) -> Pipeline:
     return out
 
 
-def _apply_projection(docs: list[Document], spec: Projection) -> list[Document]:
+def _apply_projection(
+    docs: list[Document], spec: Projection, find_projection: bool = False
+) -> list[Document]:
     """Apply a projection spec to a list of docs.
 
-    List specs (field-name lists) are handled inline; dict specs delegate to
-    the single Rust projection engine which supports expressions like
-    ``$$ROOT`` and ``$bsonSize``.
+    Find projection semantics are applied after sorting and slicing. Generic
+    cursors retain their aggregation-style projection expressions.
     """
+    if not find_projection:
+        if isinstance(spec, list):
+            include_fields = set(spec)
+            out: list[Document] = []
+            for doc in docs:
+                new_doc: Document = {}
+                if "_id" in doc:
+                    new_doc["_id"] = doc["_id"]
+                for field in include_fields:
+                    if field_exists(doc, field):
+                        set_value(new_doc, field, get_value(doc, field))
+                out.append(new_doc)
+            return out
+        from smongo._smongo_core import apply_projection
+
+        return [apply_projection(doc, spec) for doc in docs]
+
+    from smongo._smongo_core import apply_find_projection
+
     if isinstance(spec, list):
-        include_fields = set(spec)
-        out: list[Document] = []
-        for doc in docs:
-            new_doc: Document = {}
-            if "_id" in doc:
-                new_doc["_id"] = doc["_id"]
-            for field in include_fields:
-                if field_exists(doc, field):
-                    set_value(new_doc, field, get_value(doc, field))
-            out.append(new_doc)
-        return out
-
-    from smongo._smongo_core import apply_projection
-
-    return [apply_projection(doc, spec) for doc in docs]
+        spec = dict.fromkeys(spec, 1)
+    apply_find_projection({}, spec)
+    return [apply_find_projection(doc, spec) for doc in docs]
 
 
 # ---------------------------------------------------------------------------

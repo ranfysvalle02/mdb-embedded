@@ -75,6 +75,20 @@ pub trait StorageSession: Send + Sized {
     fn rollback_transaction(&self) -> StorageResult<()>;
     fn in_transaction(&self) -> bool;
 
+    /// Restore the pending writes of a failed operation without aborting prior writes.
+    fn with_savepoint<T, E, F>(&self, operation: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce() -> Result<T, E>,
+    {
+        if self.in_transaction() {
+            return Err(
+                StorageError::Other("transaction savepoints are not supported".into()).into(),
+            );
+        }
+        operation()
+    }
+
     /// Atomically rename a table by copying all rows from `from` to `to` and
     /// dropping `from`, all within a single transaction where the backend
     /// supports it.  The destination table must not already exist.

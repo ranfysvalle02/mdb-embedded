@@ -332,15 +332,7 @@ def _cmd_find_and_modify(
     upsert = cmd.get("upsert", False)
     fields = cmd.get("fields")
     if remove:
-        if sort_spec:
-            matching = coll.find(query)
-            if matching:
-                matching = _apply_sort(matching, sort_spec)
-                doc = coll.find_one_and_delete({"_id": matching[0]["_id"]})
-            else:
-                doc = None
-        else:
-            doc = coll.find_one_and_delete(query)
+        doc = coll.find_one_and_delete(query, projection=fields, sort=sort_spec)
     elif update_spec:
         update_spec = normalize_inbound(update_spec)
         has_operators = any(k.startswith("$") for k in update_spec)
@@ -362,10 +354,7 @@ def _cmd_find_and_modify(
 
     resp: ResponseDoc = {"ok": 1.0}
     if doc is not None:
-        out = normalize_outbound(doc)
-        if fields:
-            out = _apply_projection_single(out, fields)
-        resp["value"] = out
+        resp["value"] = normalize_outbound(doc)
     else:
         resp["value"] = None
     resp["lastErrorObject"] = {
@@ -375,32 +364,13 @@ def _cmd_find_and_modify(
     return resp
 
 
-def _apply_sort(
-    docs: list[dict[str, Any]], sort_spec: dict[str, int] | list[tuple[str, int]]
-) -> list[dict[str, Any]]:
-    """Sort a list of docs by the given sort specification."""
-    if not docs or not sort_spec:
-        return docs
-    if isinstance(sort_spec, dict):
-        keys = list(sort_spec.items())
-    else:
-        keys = sort_spec
-    for key_name, direction in reversed(keys):
-        docs = sorted(
-            docs,
-            key=lambda d, k=key_name: (get_value(d, k) is None, get_value(d, k) or ""),  # type: ignore[misc]
-            reverse=(direction == -1),
-        )
-    return docs
-
-
 def _apply_projection_single(doc: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
     """Apply a field projection — delegates to the single Rust implementation."""
     if not fields or not isinstance(fields, dict):
         return doc
-    from smongo._smongo_core import apply_projection
+    from smongo._smongo_core import apply_find_projection
 
-    result: dict[str, Any] = apply_projection(doc, fields)
+    result: dict[str, Any] = apply_find_projection(doc, fields)
     return result
 
 

@@ -455,10 +455,16 @@ class RedbCollection:
         return cast(dict[str, Any], result)
 
     def find_one_and_delete(
-        self, query: dict[str, Any], *, _internal: bool = False
+        self,
+        query: dict[str, Any],
+        *,
+        projection: dict[str, Any] | None = None,
+        _internal: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically delete and return one matching document."""
-        result = self._rust_coll.find_one_and_delete(query, internal=_internal)
+        result = self._rust_coll.find_one_and_delete(
+            query, internal=_internal, projection=projection
+        )
         if result is None:
             return None
         return cast(dict[str, Any], result)

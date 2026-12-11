@@ -19,12 +19,20 @@
 >
 > Local `find_one_and_update` supports atomic operator upserts, basic find
 > projections, and PyMongo's `ReturnDocument` values (as well as the existing
-> `"before"` / `"after"` strings). It is not supported inside a multi-document
-> transaction. Wire-protocol update and replacement upserts also execute in a
-> single storage transaction. Other PyMongo options and projection expressions
-> are not supported locally. Upsert inserts seed direct equality
+> `"before"` / `"after"` strings). Local find-and-update and
+> find-and-replace also support multi-document transactions. Wire-protocol
+> find-and-update and find-and-replace remain unsupported inside them, as do
+> regular update upserts. Outside multi-document transactions, wire-protocol
+> update and replacement upserts execute in a single storage transaction.
+> Other PyMongo options and projection expressions are not supported locally.
+> Upsert inserts seed direct equality
 > top-level fields from the filter; complex filter equality extraction is not
 > supported.
+>
+> Unique indexes compare scalar Decimal128, integer, and double values exactly;
+> numeric equivalence inside indexed arrays or embedded documents is not
+> supported. Existing indexes containing numerically equivalent Decimal128
+> values may require duplicate resolution and rebuilding.
 
 For example, using a local store:
 
@@ -276,6 +284,34 @@ Create single-field, compound, unique, sparse, and TTL indexes backed by the eng
 - **Collection Scan** -- fallback full-table scan
 
 Sortable key encoding (IEEE 754 bit-flipping for numbers, hex inversion for descending fields) ensures correct lexicographic ordering across mixed types.
+
+#### Recovering indexes affected by pre-2.0.2 collisions
+
+Older versions could lose B-tree index entries while retaining the documents.
+Stop all processes and sync managers using the store, close their clients, and
+copy the entire local store directory to a separate backup location. Verify
+the backup can be opened separately before changing the original. The method
+below rebuilds **all** secondary indexes on a collection; use it only if the
+collection has B-tree indexes exclusively. For other index types, consult their
+specific recovery procedures. With smongo 2.0.2 or newer:
+
+```python
+from smongo import MongoClient
+
+client = MongoClient("local://./data")
+try:
+    collection = client["app"]["items"]
+    print("Indexes rebuilt:", collection.backend.rebuild_all_indexes())
+finally:
+    client.close()
+```
+
+Run this only while other processes and sync are stopped. The rebuild is
+transactional, but can fail if the stored documents violate a unique index;
+resolve duplicates using independently verified ownership, not by guessing.
+Compare indexed query results against known document IDs and trusted records
+before resuming service. Keep the offline backup until verification is complete.
+This procedure does not repair non-B-tree index types or missing documents.
 
 ### Oplog (Operations Log)
 Every mutation (insert, update, delete, index create/drop) is append-logged to a dedicated **per-collection oplog table** in the engine with timestamps, version counters, and checksums. The oplog supports **compaction** (`compact_oplog(keep=N)`) to bound growth in long-running deployments, and auto-compacts after successful sync push cycles.

@@ -12,19 +12,6 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::objectid::ObjectId as RustObjectId;
 
-/// Shallow-copy a Python dict entirely in Rust, bypassing `dict.copy()`
-/// Python method dispatch (~600ns saved per call).
-pub(crate) fn shallow_copy_dict<'py>(
-    py: Python<'py>,
-    src: &Bound<'py, PyDict>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let new = PyDict::new(py);
-    for (k, v) in src.iter() {
-        new.set_item(k, v)?;
-    }
-    Ok(new)
-}
-
 /// Convert a Python value into a BSON value.
 ///
 /// Handles the same types as the Python `_normalize` function:
@@ -328,6 +315,10 @@ pub(crate) fn bson_to_py<'py>(py: Python<'py>, val: &Bson) -> PyResult<Bound<'py
         Bson::Int32(i) => Ok(i.into_pyobject(py)?.to_owned().into_any()),
         Bson::Int64(i) => Ok(i.into_pyobject(py)?.to_owned().into_any()),
         Bson::Double(f) => Ok(f.into_pyobject(py)?.to_owned().into_any()),
+        Bson::Decimal128(value) => {
+            let cls = crate::cached_modules::bson_decimal128_cls(py)?;
+            cls.call_method1("from_bid", (PyBytes::new(py, &value.bytes()),))
+        }
         Bson::String(s) => Ok(s.into_pyobject(py)?.to_owned().into_any()),
         Bson::Binary(bin) => Ok(PyBytes::new(py, &bin.bytes).into_any()),
         Bson::ObjectId(oid) => {
@@ -376,7 +367,7 @@ pub(crate) fn bson_to_py<'py>(py: Python<'py>, val: &Bson) -> PyResult<Bound<'py
             dict.set_item("i", ts.increment)?;
             Ok(dict.into_any())
         }
-        // Decimal128, Symbol, etc. -- return as string representation
+        // Symbol and other unsupported types return as string representations.
         other => {
             let s = format!("{other}");
             Ok(s.into_pyobject(py)?.to_owned().into_any())

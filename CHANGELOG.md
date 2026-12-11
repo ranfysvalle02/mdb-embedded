@@ -7,6 +7,31 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.0.3] — 2026-12-11
+
+### Fixed
+
+- Local find cursors sort, skip, and limit before applying find projections.
+- Projected `find_one_and_delete` is atomic in local and wire operations,
+  including sorted wire deletes and deletes within multi-document transactions.
+- Local replacement writes use one transaction, preserving the original on
+  unique-index failure; facade write and index operations translate duplicate
+  key errors to PyMongo's exception type.
+- Native BSON-to-Python conversion preserves Decimal128 values, including their
+  original binary representation.
+- Unique indexes enforce exact numeric equivalence for scalar Decimal128,
+  integer, and double values, including during index builds and rebuilds.
+- Local find-and-update and find-and-replace support multi-document transactions.
+  Failed transactional writes restore their staged index and document changes.
+
+### Known limitations
+
+- Unique-index numeric equivalence inside arrays and embedded documents remains
+  unsupported. Existing indexes containing equivalent Decimal128 values may
+  require duplicate resolution and rebuilding. Wire find-and-update and
+  find-and-replace, and regular update upserts, remain unsupported inside
+  multi-document transactions.
+
 ## [2.0.2] — 2026-12-11
 
 ### Fixed

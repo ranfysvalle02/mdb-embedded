@@ -1,13 +1,17 @@
 """Tests for smongo.client facade API."""
 
 import gc
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from bson import Decimal128
 from bson.int64 import Int64
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-from smongo._smongo_core import DuplicateKeyError as NativeDuplicateKeyError
 from smongo.aggregation import Cursor
 from smongo.client import Collection, Database, MongoClient
 
@@ -205,8 +209,69 @@ class TestCollectionFacade:
         coll = client["app"]["items"]
         coll.insert_one({"_id": "first", "key": 1})
         coll.insert_one({"_id": "second", "key": Int64(1)})
-        with pytest.raises(NativeDuplicateKeyError):
+        with pytest.raises(DuplicateKeyError):
             coll.create_index("key", unique=True)
+        client.close()
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            (Decimal128("1.00"), 1),
+            (Decimal128("-0"), -0.0),
+            (Decimal128("1.5"), 1.5),
+            (Decimal128("NaN"), float("nan")),
+            (Decimal128("Infinity"), float("inf")),
+            (Decimal128("-Infinity"), float("-inf")),
+            (Decimal128("1E+2"), Decimal128("100.00")),
+            (Decimal128("1E-6176"), Decimal128("10E-6177")),
+            (Decimal128("1E+6144"), Decimal128("10E+6143")),
+            (Decimal128("9007199254740992"), 9007199254740992.0),
+        ],
+    )
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("build", [False, True])
+    def test_unique_index_decimal_numeric_equivalence(self, tmp_path, values, reverse, build):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        first, second = values[::-1] if reverse else values
+        if not build:
+            coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "first", "key": first})
+        if build:
+            coll.insert_one({"_id": "second", "key": second})
+            with pytest.raises(DuplicateKeyError):
+                coll.create_index("key", unique=True)
+        else:
+            with pytest.raises(DuplicateKeyError):
+                coll.insert_one({"_id": "second", "key": second})
+        client.close()
+
+    def test_unique_index_decimal_double_is_not_lossily_rounded(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "decimal", "key": Decimal128("0.1")})
+        coll.insert_one({"_id": "double", "key": 0.1})
+        coll.insert_one({"_id": "large_decimal", "key": Decimal128("9007199254740993")})
+        coll.insert_one({"_id": "large_double", "key": 9007199254740992.0})
+        assert coll.backend.rebuild_all_indexes() == 1
+        client.close()
+
+    def test_compound_decimal_unique_index_update_and_upsert(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index([("owner", 1), ("key", 1)], unique=True)
+        coll.insert_one({"_id": "first", "owner": "alice", "key": Decimal128("1.0")})
+        coll.insert_one({"_id": "second", "owner": "bob", "key": 1})
+        with pytest.raises(DuplicateKeyError):
+            coll.update_one({"_id": "second"}, {"$set": {"owner": "alice"}})
+        with pytest.raises(DuplicateKeyError):
+            coll.find_one_and_update(
+                {"_id": "third"}, {"$set": {"owner": "alice", "key": 1.0}}, upsert=True
+            )
+        assert coll.find_one({"_id": "second"})["owner"] == "bob"
+        assert coll.find_one({"_id": "third"}) is None
+        assert coll.backend.rebuild_all_indexes() == 1
         client.close()
 
     def test_unique_index_distinguishes_large_integer_from_rounded_double(self, tmp_path):
@@ -225,7 +290,7 @@ class TestCollectionFacade:
         coll = client["app"]["items"]
         coll.insert_one({"_id": "first", "key": "Example"})
         coll.insert_one({"_id": "second", "key": "example"})
-        with pytest.raises(NativeDuplicateKeyError):
+        with pytest.raises(DuplicateKeyError):
             coll.create_index("key", unique=True, collation={"locale": "en", "strength": 2})
         client.close()
 
@@ -259,6 +324,145 @@ class TestCollectionFacade:
         doc = c.to_list()[0]
         assert "name" in doc
         assert "age" not in doc
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    @pytest.mark.parametrize("projection", [{"_id": 0, "seq": 0}, {"_id": 0, "id": 1}])
+    def test_find_sorts_before_projection_skip_limit(self, tmp_path, indexed, projection):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        if indexed:
+            coll.create_index("owner")
+        for seq in (3, 1, 2, 4):
+            coll.insert_one({"id": str(seq), "owner": "u", "updated": "t", "seq": seq})
+        docs = list(
+            coll.find({"owner": "u"}, projection)
+            .sort([("updated", -1), ("seq", -1), ("id", 1)])
+            .skip(1)
+            .limit(2)
+        )
+        assert [doc["id"] for doc in docs] == ["3", "2"]
+        assert all("_id" not in doc and "seq" not in doc for doc in docs)
+        client.close()
+
+    @pytest.mark.parametrize(
+        ("projection", "expected"),
+        [
+            ({"_id": 1}, {"_id": "item"}),
+            ({"nested.a": 1}, {"_id": "item", "nested": {"a": 3}}),
+            (["nested.a"], {"_id": "item", "nested": {"a": 3}}),
+        ],
+    )
+    def test_find_deferred_projection_uses_find_semantics(self, tmp_path, projection, expected):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.insert_one({"_id": "item", "nested": {"a": 3, "b": 4}})
+        assert list(coll.find({}, projection)) == [expected]
+        client.close()
+
+    def test_find_invalid_projection_raises_on_empty_collection(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        with pytest.raises(RuntimeError, match="projection"):
+            list(coll.find({}, {"a": 1, "b": 0}))
+        client.close()
+
+    @pytest.mark.parametrize("projection", [{"_id": 1}, {"owner": 0}, ["owner"]])
+    def test_find_one_and_delete_projection_and_owner(self, tmp_path, projection):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.insert_one({"_id": "item", "owner": "alice", "value": 1})
+        assert coll.find_one_and_delete({"_id": "item", "owner": "bob"}, projection) is None
+        assert coll.find_one({"_id": "item"}) is not None
+        deleted = coll.find_one_and_delete({"_id": "item", "owner": "alice"}, projection)
+        expected = {
+            "{'_id': 1}": {"_id": "item"},
+            "{'owner': 0}": {"_id": "item", "value": 1},
+            "['owner']": {"_id": "item", "owner": "alice"},
+        }
+        assert deleted == expected[str(projection)]
+        assert coll.find_one_and_delete({"_id": "item"}, projection) is None
+        client.close()
+
+    def test_find_one_and_delete_invalid_projection_does_not_delete(self, tmp_path):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.insert_one({"_id": "item", "owner": "alice", "value": 1})
+        with pytest.raises(RuntimeError, match="projection"):
+            coll.find_one_and_delete({"_id": "item"}, {"owner": 1, "value": 0})
+        assert coll.find_one({"_id": "item"}) is not None
+        client.close()
+
+    def test_find_one_and_delete_is_atomic_across_threads(self, tmp_path):
+        path = f"local://{tmp_path}/redb"
+        client = MongoClient(path)
+        coll = client["app"]["items"]
+        coll.insert_one({"_id": "item", "owner": "alice"})
+        barrier = threading.Barrier(8)
+
+        def delete(_):
+            barrier.wait()
+            return coll.find_one_and_delete({"_id": "item", "owner": "alice"}, {"_id": 1})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(delete, range(8)))
+        assert results.count({"_id": "item"}) == 1
+        assert results.count(None) == 7
+        client.close()
+
+    def test_restart_preview_isolation_and_lock_release(self, tmp_path):
+        script = """
+import sys
+from smongo import MongoClient
+client = MongoClient('local://' + sys.argv[1])
+primary = client['primary']['items']
+preview = client['preview']['items']
+if sys.argv[2] == 'write':
+    primary.insert_one({'_id': 'same', 'owner': 'primary'})
+    preview.insert_one({'_id': 'same', 'owner': 'preview'})
+    primary.create_index('owner')
+elif sys.argv[2] == 'drop':
+    assert primary.find_one({'_id': 'same'})['owner'] == 'primary'
+    assert preview.find_one({'_id': 'same'})['owner'] == 'preview'
+    client.drop_database('preview')
+else:
+    assert primary.find_one({'_id': 'same'})['owner'] == 'primary'
+    assert preview.find_one({'_id': 'same'}) is None
+    assert 'owner_1' in [index['name'] for index in primary.list_indexes()]
+client.close()
+"""
+        for action in ("write", "drop", "verify"):
+            subprocess.run(
+                [sys.executable, "-c", script, str(tmp_path / "store"), action],
+                check=True,
+                timeout=30,
+            )
+
+    @pytest.mark.parametrize(
+        "operation",
+        ["insert_one", "insert_many", "update_one", "update_many", "replace_one", "find_replace"],
+    )
+    def test_local_writes_report_pymongo_duplicate_key(self, tmp_path, operation):
+        client = MongoClient(f"local://{tmp_path}/redb")
+        coll = client["app"]["items"]
+        coll.create_index("key", unique=True)
+        coll.insert_one({"_id": "first", "key": "taken"})
+        coll.insert_one({"_id": "second", "key": "free"})
+        with pytest.raises(DuplicateKeyError):
+            if operation == "insert_one":
+                coll.insert_one({"_id": "third", "key": "taken"})
+            elif operation == "insert_many":
+                coll.insert_many([{"_id": "third", "key": "taken"}])
+            elif operation == "update_one":
+                coll.update_one({"_id": "second"}, {"$set": {"key": "taken"}})
+            elif operation == "update_many":
+                coll.update_many({"_id": "second"}, {"$set": {"key": "taken"}})
+            elif operation == "replace_one":
+                coll.replace_one({"_id": "second"}, {"key": "taken"})
+            else:
+                coll.find_one_and_replace({"_id": "second"}, {"key": "taken"})
+        assert coll.find_one({"_id": "first"})["key"] == "taken"
+        assert coll.find_one({"_id": "second"})["key"] == "free"
+        client.close()
 
     def test_find_one(self, tmp_path):
         client = MongoClient(f"local://{tmp_path}/redb")

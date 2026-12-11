@@ -51,6 +51,7 @@ use crate::storage::{DefaultSession, StorageCursor, StorageError, StorageResult,
 // ── Sub-modules ──────────────────────────────────────────────────────
 mod aggregate;
 mod crud;
+pub use crud::project_find;
 pub(crate) mod cursor;
 mod exec;
 mod explain;

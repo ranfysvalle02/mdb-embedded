@@ -10,6 +10,8 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 bson = "2"
+bigdecimal = "0.3"
+num-bigint = "0.4"
 chrono = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

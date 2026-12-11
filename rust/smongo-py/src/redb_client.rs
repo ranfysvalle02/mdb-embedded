@@ -650,24 +650,36 @@ impl RedbLocalCollection {
         py: Python<'_>,
         filter: &Bound<'_, PyDict>,
         internal: bool,
+        projection: Option<&Bound<'_, PyDict>>,
+        sort: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let before_opt = self.find_one(py, filter, None)?;
-        let Some(before_py) = before_opt else {
-            return Ok(py.None().into_bound(py).into_any().unbind());
-        };
-        let before_bound = before_py.bind(py);
-        let out = crate::bson_helpers::shallow_copy_dict(py, before_bound.cast::<PyDict>()?)?
-            .unbind()
-            .into_bound(py)
-            .into_any()
-            .unbind();
-        let id = before_bound
-            .get_item("_id")?
-            .ok_or_else(|| PyRuntimeError::new_err("missing _id"))?;
-        let id_filter = PyDict::new(py);
-        id_filter.set_item("_id", id)?;
-        self.delete_one(py, &id_filter, internal)?;
-        Ok(out)
+        let query = crate::bson_helpers::pydict_to_doc(filter)?;
+        let projection = projection
+            .map(crate::bson_helpers::pydict_to_doc)
+            .transpose()?;
+        let sort = sort.map(crate::bson_helpers::pydict_to_doc).transpose()?;
+        let guard = self.txn_slot.lock();
+        let image = if let Some(ref ts) = *guard {
+            let view = ts
+                .collection(&self.db.physical_collection_name(&self.name))
+                .map_err(|e| map_database_error(e, "collection"))?;
+            view.find_one_and_delete(query, projection, sort)
+        } else {
+            drop(guard);
+            self.engine_col()?.find_one_and_delete(
+                query,
+                DeleteOptions { internal },
+                projection,
+                sort,
+            )
+        }
+        .map_err(|e| map_collection_error(e, "find_one_and_delete"))?;
+        match image {
+            Some(doc) => Ok(crate::bson_helpers::doc_to_pydict(py, &doc)?
+                .into_any()
+                .unbind()),
+            None => Ok(py.None()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -686,16 +698,29 @@ impl RedbLocalCollection {
         let projection = projection
             .map(crate::bson_helpers::pydict_to_doc)
             .transpose()?;
-        let collection = self.engine_col()?;
-        let doc = collection
-            .find_one_and_update(
+        let guard = self.txn_slot.lock();
+        let doc = if let Some(ref ts) = *guard {
+            let view = ts
+                .collection(&self.db.physical_collection_name(&self.name))
+                .map_err(|e| map_database_error(e, "collection"))?;
+            view.find_one_and_update(
+                query,
+                update,
+                upsert,
+                return_document == "after",
+                projection,
+            )
+        } else {
+            drop(guard);
+            self.engine_col()?.find_one_and_update(
                 query,
                 update,
                 UpdateOptions { upsert, internal },
                 return_document == "after",
                 projection,
             )
-            .map_err(|e| map_collection_error(e, "find_one_and_update"))?;
+        }
+        .map_err(|e| map_collection_error(e, "find_one_and_update"))?;
         match doc {
             Some(doc) => Ok(crate::bson_helpers::doc_to_pydict(py, &doc)?
                 .into_any()
@@ -713,33 +738,32 @@ impl RedbLocalCollection {
         return_document: &str,
         internal: bool,
     ) -> PyResult<Py<PyAny>> {
-        let Some(before_py) = self.find_one(py, filter, None)? else {
-            if !upsert {
-                return Ok(py.None().into_bound(py).into_any().unbind());
-            }
-            let rep = crate::bson_helpers::shallow_copy_dict(py, replacement)?;
-            self.insert_one(py, &rep, internal)?;
-            if return_document == "after" {
-                return Ok(rep.clone().into_any().unbind());
-            }
-            return Ok(py.None().into_bound(py).into_any().unbind());
-        };
-        let before_bound = before_py.bind(py);
-        let before_store =
-            crate::bson_helpers::shallow_copy_dict(py, before_bound.cast::<PyDict>()?)?.unbind();
-        let id = before_bound
-            .get_item("_id")?
-            .ok_or_else(|| PyRuntimeError::new_err("missing _id"))?;
-        let id_filter = PyDict::new(py);
-        id_filter.set_item("_id", &id)?;
-        let rep = crate::bson_helpers::shallow_copy_dict(py, replacement)?;
-        rep.set_item("_id", id)?;
-        self.delete_one(py, &id_filter, internal)?;
-        self.insert_one(py, &rep, internal)?;
-        if return_document == "after" {
-            Ok(rep.unbind().into_bound(py).into_any().unbind())
+        let query = crate::bson_helpers::pydict_to_doc(filter)?;
+        let replacement = crate::bson_helpers::pydict_to_doc(replacement)?;
+        let guard = self.txn_slot.lock();
+        let image = if let Some(ref ts) = *guard {
+            let view = ts
+                .collection(&self.db.physical_collection_name(&self.name))
+                .map_err(|e| map_database_error(e, "collection"))?;
+            view.find_one_and_replace(query, replacement, upsert, return_document == "after")
         } else {
-            Ok(before_store.into_bound(py).into_any().unbind())
+            drop(guard);
+            self.engine_col()?
+                .find_one_and_replace_with_options(
+                    query,
+                    replacement,
+                    UpdateOptions { upsert, internal },
+                    return_document == "after",
+                    FindOptions::default(),
+                )
+                .map(|(image, _)| image)
+        }
+        .map_err(|e| map_collection_error(e, "find_one_and_replace"))?;
+        match image {
+            Some(doc) => Ok(crate::bson_helpers::doc_to_pydict(py, &doc)?
+                .into_any()
+                .unbind()),
+            None => Ok(py.None()),
         }
     }
 }
@@ -888,13 +912,14 @@ impl RedbLocalCollection {
             let v = ts
                 .collection(&self.db.physical_collection_name(&self.name))
                 .map_err(|e| map_database_error(e, "collection"))?;
-            let mut ids = Vec::new();
-            for doc in docs {
-                let r = v
-                    .insert_one(doc)
-                    .map_err(|e| map_collection_error(e, "insert_many"))?;
-                ids.push(r.inserted_id);
-            }
+            let ids = ts
+                .session()
+                .with_savepoint(|| {
+                    docs.into_iter()
+                        .map(|doc| v.insert_one(doc).map(|result| result.inserted_id))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|e| map_collection_error(e, "insert_many"))?;
             let result_dict = PyDict::new(py);
             let id_list = PyList::empty(py);
             for id in ids {
@@ -1256,14 +1281,16 @@ impl RedbLocalCollection {
         self.update(py, filter, update, multi, upsert, false)
     }
 
-    #[pyo3(signature = (filter, *, internal=false))]
+    #[pyo3(signature = (filter, *, internal=false, projection=None, sort=None))]
     pub fn find_one_and_delete(
         &self,
         py: Python<'_>,
         filter: &Bound<'_, PyDict>,
         internal: bool,
+        projection: Option<&Bound<'_, PyDict>>,
+        sort: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        self.find_one_and_delete_core(py, filter, internal)
+        self.find_one_and_delete_core(py, filter, internal, projection, sort)
     }
 
     #[pyo3(signature = (filter, replacement, *, upsert=false, return_document="before", internal=false))]
